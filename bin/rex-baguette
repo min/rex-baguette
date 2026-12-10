@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Self-bootstrapping launcher for rex-baguette.
+# Automatically builds the native Swift streamer on first run (or after git pull),
+# showing a Rex OSC 7501 working spinner, then execs the compiled binary.
+
+SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "$SOURCE" ]]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+REPO_ROOT="$(cd -P "$(dirname "$SOURCE")/.." && pwd)"
+BIN="$REPO_ROOT/.build/release/rex-baguette-stream"
+
+needs_build=0
+if [[ ! -x "$BIN" ]]; then
+  needs_build=1
+elif [[ "$REPO_ROOT/Package.swift" -nt "$BIN" ]]; then
+  needs_build=1
+elif [[ -n "$(find "$REPO_ROOT/Sources" -type f -newer "$BIN" -print -quit 2>/dev/null)" ]]; then
+  needs_build=1
+fi
+
+if [[ "$needs_build" -eq 1 ]]; then
+  # Report build progress to Rex tab spinner (OSC 7501)
+  printf '\033]7501;state=working;app=baguette;msg=Building rex-baguette (first run)\007' >&2
+  printf 'Building rex-baguette-stream (first run only)...\n' >&2
+  if ! (cd "$REPO_ROOT" && swift build -c release); then
+    printf '\033]7501;state=failed;app=baguette;msg=Build failed\007' >&2
+    printf 'Failed to build rex-baguette-stream. Press Enter to close.\n' >&2
+    read -r _ || true
+    exit 1
+  fi
+fi
+
+exec "$BIN" "$@"

@@ -1,0 +1,73 @@
+excluded:
+  - .build
+  - .swiftpm
+  - build
+  - DerivedData
+  - "**/*.generated.swift"
+
+disabled_rules:
+  - todo
+  - line_length
+  - trailing_comma
+
+opt_in_rules:
+  # Syntax-aware: require names in multiline closures, allow shorthand on one line.
+  - anonymous_argument_in_multiline_closure
+  - empty_count
+  - empty_string
+  - explicit_init
+  - first_where
+  - force_unwrapping
+  - last_where
+  - sorted_first_last
+  - closure_spacing
+  - contains_over_filter_count
+  - redundant_nil_coalescing
+  - prefer_self_in_static_references
+
+analyzer_rules:
+  - unused_declaration
+  - unused_import
+
+identifier_name:
+  excluded:
+    - id
+    - x
+    - y
+    - u
+    - v
+    - w
+    - h
+    - on
+    - ok
+
+nesting:
+  type_level: 2
+
+custom_rules:
+  named_function_parameter:
+    name: "Named parameter without an alias"
+    # Inspect multiline function and initializer signatures, including closure parameter types.
+    # Framework overrides, required initializers, and C FFI declarations keep their mandated signatures.
+    regex: '^(?![^\n]*\b(?:override|required)\b)[^\n]*\b(func\s+\w+(?:<[^>{}]+>)?|init[?!]?)(?=\s*\((?:[^(){}]|\([^(){}]*\))*?\b(?:_\s*(?:\w+\s*)?|[A-Za-z]\w*\s+(?:_|[A-Za-z]\w*)\s*):)'
+    message: "Use one named parameter: `func load(deviceID: String)`, without `_` or an external/internal alias."
+    capture_group: 1
+    excluded_match_kinds:
+      - comment
+      - doccomment
+      - string
+    severity: warning
+
+  objective_c_function_name:
+    name: "Swift-style function name"
+    # Put argument descriptions in labels instead of With/For/Using/etc. selector phrases.
+    regex: '^(?![^\n]*\b(?:override|required)\b)[^\n]*\bfunc\s+(\w+(?:With|For|Using|From|To|By|At)[A-Z]\w*)\s*(?:<[^>{}]+>)?\s*\(\s*\w'
+    message: "Move parameter descriptions into labels: prefer `load(deviceID:)` over `loadWithDeviceID(...)`."
+    capture_group: 1
+    excluded_match_kinds:
+      - comment
+      - doccomment
+      - string
+    severity: warning
+
+reporter: "xcode"

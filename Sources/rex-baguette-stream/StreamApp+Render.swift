@@ -105,7 +105,7 @@ extension StreamApp {
 
     func renderSplash(message: String) {
         let midRow = max(1, (terminalGeom.rows - 1) / 2)
-        let text = "🥖 \(message)"
+        let text = "🥖 \(TerminalText.singleLine(text: message))"
         let col = max(1, (terminalGeom.cols - text.count) / 2 + 1)
         var out = Data("\u{1B}[2J\u{1B}[\(midRow);\(col)H\u{1B}[1;38;5;252m\(text)\u{1B}[0m".utf8)
         out.append(statusBar.render(state: currentStatusBarState()))
@@ -128,7 +128,7 @@ extension StreamApp {
         }
     }
 
-    private func onRender(generation: Int, work: @escaping (StreamApp) -> Void) {
+    func onRender(generation: Int, work: @escaping (StreamApp) -> Void) {
         renderQueue.async { [weak self] in
             guard let self, bridgeGeneration == generation else { return }
             work(self)

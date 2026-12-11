@@ -120,19 +120,27 @@ struct CLIConfig {
         if arg == "--boot" {
             config.bootIfNeeded = true; return index
         }
+        let option = TerminalText.singleLine(text: arg)
         if let handler = valueOptions[arg] {
             let next = index + 1
             if next >= args.count {
-                fputs("rex-baguette-stream: warning: missing value for \(arg)\n", stderr)
+                fputs("rex-baguette-stream: warning: missing value for \(option)\n", stderr)
             } else if !handler(args[next], &config) {
-                fputs("rex-baguette-stream: warning: ignoring invalid value '\(args[next])' for \(arg)\n", stderr)
+                let value = TerminalText.singleLine(text: args[next])
+                fputs(
+                    "rex-baguette-stream: warning: ignoring invalid value '\(value)' for \(option)\n",
+                    stderr
+                )
             }
             return next
         }
         if !arg.hasPrefix("-"), config.udid.isEmpty {
             config.udid = arg
         } else {
-            fputs("rex-baguette-stream: warning: ignoring unrecognized argument '\(arg)'\n", stderr)
+            fputs(
+                "rex-baguette-stream: warning: ignoring unrecognized argument '\(option)'\n",
+                stderr
+            )
         }
         return index
     }

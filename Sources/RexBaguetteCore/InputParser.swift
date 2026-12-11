@@ -15,12 +15,16 @@ public final class TerminalInputParser {
     ]
     private static let maxStringSequenceLength = 4096
 
+    private static let pasteEnd = Data("\u{1B}[201~".utf8)
+    private static let pasteLimit = 1024 * 1024
+    private var inPaste = false
+    private var paste = Data()
     private var buffer: [UInt8] = []
 
     public init() {}
 
     public var hasPendingEscape: Bool {
-        buffer.first == 0x1B && (buffer.count == 1 || buffer[1] == 0x5F)
+        !inPaste && buffer.first == 0x1B && (buffer.count == 1 || buffer[1] == 0x5F)
     }
 
     public func feed(data: Data) -> [TerminalEvent] {
@@ -50,6 +54,7 @@ public final class TerminalInputParser {
     }
 
     private func consumeNext(flushBareEscape: Bool) -> ParseStep {
+        if inPaste { return consumePaste() }
         let lead = buffer[0]
         if lead == 0x1B {
             return consumeEscape(flushBareEscape: flushBareEscape)
@@ -94,6 +99,22 @@ public final class TerminalInputParser {
         }
     }
 
+    private func consumePaste() -> ParseStep {
+        let end = Data(buffer).range(of: Self.pasteEnd)
+        // Keep a possible partial terminator across reads, even when discarding oversized pastes.
+        let count = end?.lowerBound ?? max(0, buffer.count - Self.pasteEnd.count + 1)
+        if paste.count <= Self.pasteLimit {
+            paste.append(contentsOf: buffer.prefix(min(count, Self.pasteLimit + 1 - paste.count)))
+        }
+        buffer.removeFirst(end?.upperBound ?? count)
+        guard end != nil else { return .needMore }
+        inPaste = false
+        defer { paste = Data() }
+        guard !paste.isEmpty, paste.count <= Self.pasteLimit,
+              let text = String(data: paste, encoding: .utf8) else { return .parsed(nil) }
+        return .parsed(.paste(text))
+    }
+
     private func consumeAPC() -> ParseStep {
         var idx = 2
         while idx + 1 < buffer.count {
@@ -136,6 +157,10 @@ public final class TerminalInputParser {
     }
 
     private func interpretCSI(params: String, finalByte: UInt8) -> TerminalEvent? {
+        if params == "200", finalByte == 0x7E {
+            inPaste = true
+            return nil
+        }
         if params.hasPrefix("<"), finalByte == 0x4D || finalByte == 0x6D {
             return parseSGRMouse(params: params, isRelease: finalByte == 0x6D)
         }

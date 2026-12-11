@@ -25,7 +25,7 @@ let package = Package(
         ),
         .testTarget(
             name: "RexBaguetteTests",
-            dependencies: ["RexBaguetteCore"]
+            dependencies: ["RexBaguetteCore", "rex-baguette-stream"]
         ),
     ]
 )

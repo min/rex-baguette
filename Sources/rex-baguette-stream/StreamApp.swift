@@ -102,7 +102,7 @@ final class StreamApp {
             cleanedUp = true
             bridge.stop()
             let seq = "\u{1B}_Ga=d,d=A,q=2\u{1B}\\\u{1B}[?1016l\u{1B}[?1006l\u{1B}[?1002l\u{1B}[?1000l"
-                + "\u{1B}[?25h\u{1B}]7501;state=idle\u{07}\u{1B}[?1049l"
+                + "\u{1B}[?2004l\u{1B}[?25h\u{1B}]7501;state=idle\u{07}\u{1B}[?1049l"
             writeStdout(data: Data(seq.utf8))
             if rawModeEnabled {
                 tcsetattr(STDIN_FILENO, TCSAFLUSH, &originalTermios)
@@ -157,8 +157,7 @@ final class StreamApp {
         tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw)
         rawModeEnabled = true
         let seq = "\u{1B}[?1049h\u{1B}[?25l\u{1B}[2J\u{1B}[H\u{1B}[?1000h\u{1B}[?1002h\u{1B}[?1006h"
-            + "\u{1B}]2;Sim: \(currentDeviceName)\u{07}"
-            + "\u{1B}]7501;state=working;app=baguette;msg=Streaming \(currentDeviceName)\u{07}"
+            + "\u{1B}[?2004h" + TerminalText.streamingTitle(name: currentDeviceName)
         writeStdout(data: Data(seq.utf8))
     }
 

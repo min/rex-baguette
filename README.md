@@ -140,6 +140,8 @@ Bind any action via `keys = { <short_name> = "<key>" }` (`stream`, `stream_float
 
 ### Type Mode
 
+In terminals that support bracketed paste, terminal pastes up to 1 MiB are sent as text only in Type Mode. Touch Mode and the device picker ignore them. In other terminals, pasted text can trigger shortcuts. Use the **p** shortcut in Touch Mode to paste the host clipboard. Switching simulators discards any pending clipboard result for the previous device.
+
 - Forwards printable ASCII, special keys (`Enter`, `Backspace`, `Tab`, `Shift+Tab`, arrows, `Delete`, `Home`/`End`), and Unicode directly to the simulator.
 - `Ctrl+<letter>` is sent as `Cmd+<letter>` (e.g. `Ctrl+A` → Select All, `Ctrl+V` → Paste), except for the keys the pane keeps for itself — `Ctrl+C` (quit), `Ctrl+K` (leave Type Mode), `Ctrl+P` (switch simulator) — and `Ctrl+H`/`I`/`J`/`M`, which terminals deliver as Backspace/Tab/Enter.
 - Press `Esc` or `Ctrl+K` (or click `[Esc:Touch]`) to return to Touch Mode.

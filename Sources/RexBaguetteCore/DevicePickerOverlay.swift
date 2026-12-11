@@ -82,7 +82,8 @@ public final class DevicePickerOverlay {
         let startCol = max(1, (cols - boxWidth) / 2 + 1)
         let reset = "\u{1B}[0m"
         let title = pad(text: " Switch Simulator  (↑/↓ or tap · Enter select · Esc cancel)", width: boxWidth)
-        let prompt = filter.isEmpty ? " Filter: (type to search by name or iOS version…)" : " Filter: \(filter)_"
+        let query = TerminalText.singleLine(text: filter)
+        let prompt = filter.isEmpty ? " Filter: (type to search by name or iOS version…)" : " Filter: \(query)_"
 
         var out = "\u{1B}[?2026h\u{1B}_Ga=d,d=A,q=2\u{1B}\\\u{1B}[2J"
             + "\u{1B}[2;\(startCol)H\u{1B}[1;38;5;255;48;5;237m\(title)\(reset)"
@@ -122,8 +123,10 @@ public final class DevicePickerOverlay {
 
     private func formatRow(sim: SimulatorInfo, boxWidth: Int) -> String {
         let marker = sim.isBooted ? "●" : "○"
-        let left = " \(marker) \(sim.name)\(sim.udid == activeUDID ? " [current]" : "")  (\(sim.runtime))"
-        let right = sim.isBooted ? "Booted" : sim.state
+        let name = TerminalText.singleLine(text: sim.name)
+        let runtime = TerminalText.singleLine(text: sim.runtime)
+        let left = " \(marker) \(name)\(sim.udid == activeUDID ? " [current]" : "")  (\(runtime))"
+        let right = sim.isBooted ? "Booted" : TerminalText.singleLine(text: sim.state)
         guard left.count + right.count + 2 <= boxWidth else { return pad(text: left, width: boxWidth) }
         return left + String(repeating: " ", count: max(1, boxWidth - left.count - right.count - 1)) + right + " "
     }

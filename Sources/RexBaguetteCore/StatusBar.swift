@@ -38,12 +38,12 @@ public struct StatusBarState {
     ) {
         self.cols = cols
         self.row = row
-        self.deviceName = deviceName
+        self.deviceName = TerminalText.singleLine(text: deviceName)
         self.mode = mode
         self.fps = fps
         self.targetFPS = targetFPS
         self.displayScale = displayScale
-        self.statusMessage = statusMessage
+        self.statusMessage = statusMessage.map(TerminalText.singleLine)
         self.showHelp = showHelp
     }
 }

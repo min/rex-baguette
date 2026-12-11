@@ -119,8 +119,7 @@ extension StreamApp {
         if !config.sessionID.isEmpty {
             sessionStore.save(sessionID: config.sessionID, udid: simulator.udid, name: simulator.name)
         }
-        let seq = "\u{1B}_Ga=d,d=A,q=2\u{1B}\\\u{1B}]2;Sim: \(simulator.name)\u{07}"
-            + "\u{1B}]7501;state=working;app=baguette;msg=Streaming \(simulator.name)\u{07}"
+        let seq = "\u{1B}_Ga=d,d=A,q=2\u{1B}\\" + TerminalText.streamingTitle(name: simulator.name)
         writeStdout(data: Data(seq.utf8))
 
         let newBridge = BaguetteBridge(

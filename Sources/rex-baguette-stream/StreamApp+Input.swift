@@ -69,7 +69,7 @@ extension StreamApp {
         }
     }
 
-    private func handleEvent(event: TerminalEvent) {
+    func handleEvent(event: TerminalEvent) {
         switch event {
         case .decrqmResponse(let mode, let status):
             if mode == 1016, status == 1 || status == 2, config.mouseMode == "auto" {
@@ -84,6 +84,9 @@ extension StreamApp {
             }
         case .mouse(let mouse): handleMouse(mouse: mouse)
         case .key(let key): handleKey(key: key)
+        case .paste(let text):
+            guard inputMode == .type, !devicePicker.isOpen else { return }
+            bridge.sendKeyCommand(command: .paste(text: text))
         }
     }
 
@@ -232,17 +235,25 @@ extension StreamApp {
     }
 
     private func pasteClipboard() {
+        let generation = bridgeGeneration
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             let res = BaguetteBridge.runExecutableSync(executable: "/usr/bin/pbpaste", args: [], timeout: 5)
-            let text = res.exitCode == 0 ? (String(data: res.stdout, encoding: .utf8) ?? "") : ""
-            let msg = res
-                .exitCode != 0 ? "Paste failed" : (text.isEmpty ? "Clipboard is empty" : "Pasted \(text.count) chars")
-            if res.exitCode == 0, !text.isEmpty {
-                bridge.sendKeyCommand(command: .paste(text: text))
+            let text = res.exitCode == 0 ? String(data: res.stdout, encoding: .utf8) : nil
+            completeClipboardPaste(text: text, generation: generation)
+        }
+    }
+
+    func completeClipboardPaste(text: String?, generation: Int) {
+        onRender(generation: generation) { app in
+            guard let text else {
+                app.setStatus(message: "Paste failed", clearAfter: 2)
+                return
             }
-            renderQueue
-                .async { [weak self] in self?.setStatus(message: msg, clearAfter: res.exitCode == 0 ? 1.5 : 2.0) }
+            if !text.isEmpty {
+                app.bridge.sendKeyCommand(command: .paste(text: text))
+            }
+            app.setStatus(message: text.isEmpty ? "Clipboard is empty" : "Pasted \(text.count) chars", clearAfter: 1.5)
         }
     }
 }

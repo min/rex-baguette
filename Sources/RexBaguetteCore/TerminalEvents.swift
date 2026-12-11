@@ -37,6 +37,7 @@ public enum TerminalKey: Equatable, Hashable {
 public enum TerminalEvent: Equatable {
     case mouse(MouseEvent)
     case key(TerminalKey)
+    case paste(String)
     case decrqmResponse(mode: Int, status: Int)
     case pixelSizeResponse(height: Int, width: Int)
 }

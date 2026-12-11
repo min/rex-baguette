@@ -92,7 +92,7 @@ public struct ViewportLayout: Equatable {
     public let deviceWidth: Double
     public let deviceHeight: Double
 
-    public static func compute(input: ViewportComputeInput) -> Self {
+    public static func compute(input: ViewportComputeInput, resolution: Double = 1) -> Self {
         let usableRows = max(1, input.terminal.rows - input.statusBarRows)
         let usableCols = max(1, input.terminal.cols)
         let cellW = input.terminal.cellPixelWidth
@@ -127,8 +127,8 @@ public struct ViewportLayout: Equatable {
         return Self(
             terminal: input.terminal, statusBarRows: input.statusBarRows,
             originCol: originCol, originRow: originRow, cellCols: cellCols, cellRows: cellRows,
-            renderPixelWidth: max(2, Int(render.width.rounded())),
-            renderPixelHeight: max(2, Int(render.height.rounded())),
+            renderPixelWidth: max(2, Int((render.width * min(1, max(0, resolution))).rounded())),
+            renderPixelHeight: max(2, Int((render.height * min(1, max(0, resolution))).rounded())),
             imagePixelX: Double(originCol - 1) * cellW, imagePixelY: Double(originRow - 1) * cellH,
             imagePixelWidth: boxW, imagePixelHeight: boxH,
             deviceWidth: max(1.0, effDevW), deviceHeight: max(1.0, effDevH)

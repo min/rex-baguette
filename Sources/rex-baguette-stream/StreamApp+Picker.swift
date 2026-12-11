@@ -19,6 +19,8 @@ extension StreamApp {
     }
 
     func openDevicePicker() {
+        redrawVersion += 1
+        displayedJPEG = nil
         devicePicker.open(currentUDID: currentUDID)
         renderPickerOverlay()
         let activeBridge = bridge
@@ -103,6 +105,8 @@ extension StreamApp {
             return
         }
         bridgeGeneration += 1
+        pacing = FramePacing()
+        needsClear = true
         bridge.stop()
         currentUDID = simulator.udid
         currentDeviceName = simulator.name

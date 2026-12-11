@@ -16,6 +16,12 @@ final class StreamApp {
     var bridgeGeneration = 0
 
     let renderQueue = DispatchQueue(label: "rex.baguette.render")
+    let output = TerminalOutput()
+    let encodeQueue = DispatchQueue(label: "rex.baguette.encode", qos: .userInitiated)
+    var pacing = FramePacing()
+    var redrawVersion = 0
+    var needsClear = false
+    var displayedJPEG: Data?
     let frameLock = NSLock()
     var pendingJPEG: Data?
     var pendingGeneration = 0
@@ -71,9 +77,9 @@ final class StreamApp {
             fputs("Error: rex-baguette-stream must be run inside an interactive terminal (Rex pane).\n", stderr)
             return 1
         }
+        originalStdinFlags = fcntl(STDIN_FILENO, F_GETFL, 0)
+        output.start()
         setupTerminal()
-        setupSignals()
-        setupStdinReader()
         refreshTerminalGeometry()
         if config.mouseMode == "pixel" {
             enablePixelMouse()
@@ -89,6 +95,8 @@ final class StreamApp {
         launchBootstrap(
             activeBridge: bridge, generation: bridgeGeneration, deviceName: currentDeviceName, boot: config.bootIfNeeded
         )
+        setupSignals()
+        setupStdinReader()
         dispatchMain()
     }
 
@@ -103,9 +111,10 @@ final class StreamApp {
             bridge.stop()
             let seq = "\u{1B}_Ga=d,d=A,q=2\u{1B}\\\u{1B}[?1016l\u{1B}[?1006l\u{1B}[?1002l\u{1B}[?1000l"
                 + "\u{1B}[?2004l\u{1B}[?25h\u{1B}]7501;state=idle\u{07}\u{1B}[?1049l"
-            writeStdout(data: Data(seq.utf8))
+            output.finish(reset: Data(seq.utf8))
             if rawModeEnabled {
-                tcsetattr(STDIN_FILENO, TCSAFLUSH, &originalTermios)
+                tcflush(STDIN_FILENO, TCIFLUSH)
+                tcsetattr(STDIN_FILENO, TCSANOW, &originalTermios)
                 rawModeEnabled = false
             }
             if originalStdinFlags >= 0 {
@@ -130,24 +139,7 @@ final class StreamApp {
     }
 
     func writeStdout(data: Data) {
-        guard !data.isEmpty else { return }
-        data.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.baseAddress else { return }
-            var offset = 0
-            while offset < data.count {
-                let written = Darwin.write(STDOUT_FILENO, base.advanced(by: offset), data.count - offset)
-                if written > 0 {
-                    offset += written
-                } else if written < 0, errno == EINTR {
-                    continue
-                } else if written < 0, errno == EAGAIN {
-                    var pfd = pollfd(fd: STDOUT_FILENO, events: Int16(POLLOUT), revents: 0)
-                    _ = poll(&pfd, 1, 250)
-                } else {
-                    break
-                }
-            }
-        }
+        output.submit(data: data)
     }
 
     private func setupTerminal() {
@@ -177,7 +169,6 @@ final class StreamApp {
     }
 
     private func setupStdinReader() {
-        originalStdinFlags = fcntl(STDIN_FILENO, F_GETFL, 0)
         _ = fcntl(STDIN_FILENO, F_SETFL, originalStdinFlags | O_NONBLOCK)
         let src = DispatchSource.makeReadSource(fileDescriptor: STDIN_FILENO, queue: renderQueue)
         src.setEventHandler { [weak self] in self?.readStdin() }

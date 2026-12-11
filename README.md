@@ -13,7 +13,7 @@
 ## Features
 
 - **Zero manual build step**: Install via [Amber](https://github.com/rawnly/amber) or `git clone` + `dofile()`. On first launch, `bin/rex-baguette` compiles the Swift streamer automatically (~4s, with a Rex tab spinner) and caches it.
-- **Sharp, flicker-free streaming**: Decodes `baguette stream --format mjpeg` via `ImageIO`/`CoreGraphics`, transmits RFC 1950 `zlib`-compressed RGB24 frames (`f=24,o=z`) using DEC 2026 synchronized output + atomic in-place Kitty replacement, and automatically matches 1:1 Retina pixels at `1.5×`.
+- **Sharp, flicker-free streaming**: Decodes `baguette stream --format mjpeg` via ImageIO and scales frames with Accelerate, transmits RFC 1950 `zlib`-compressed RGB24 frames (`f=24,o=z`) using DEC 2026 synchronized output + atomic in-place Kitty replacement, and automatically matches 1:1 Retina pixels at `1.5×`.
 - **Interactive touch, gestures & resizing**: Click to tap, drag to swipe, scroll wheel forwarding, automatic top/bottom system edge detection (Home Bar & Notification Center), and live zoom controls (`[-]` `[1.5x]` `[+]` / `[` `]` `0`) that retune `baguette stream` resolution on the fly.
 - **Keyboard forwarding & clipboard paste**: Toggle **Type Mode** (`i` / `Enter` / `Ctrl+K` / `[i:Type]`) to forward ASCII keys, special keys, and Unicode text directly to the simulator, or press `p` to paste your macOS clipboard.
 - **Hardware buttons & rotation**: Single-key shortcuts, clickable bottom HUD toolbar buttons, and Rex Command Palette actions for Home, App Switcher, Lock, Rotate, Volume, Action Button, Software Keyboard, Notification Center, and Xcode 27 input healing (`baguette heal`).
@@ -103,6 +103,7 @@ Open the Rex Command Palette and search `Baguette`:
 | Action | Description |
 | --- | --- |
 | `baguette_stream` | Stream this session's simulator (or pick one) in a split pane |
+| `baguette_browser` | Open the selected simulator in the client browser using an existing `baguette serve` instance |
 | `baguette_stream_float` | Stream this session's simulator (or pick one) in a floating overlay |
 | `baguette_pick_device` | Bind this Rex session to a simulator and hot-swap any open simulator pane |
 | `baguette_toggle_float` | Minimize/restore the active floating simulator (or launch one) |
@@ -115,7 +116,7 @@ Open the Rex Command Palette and search `Baguette`:
 | `baguette_screenshot` | Save a JPEG screenshot of this session's simulator |
 | `baguette_heal` | Reclaim touch input from Xcode 27 Device Hub (restarts SpringBoard) |
 
-Bind any action via `keys = { <short_name> = "<key>" }` (`stream`, `stream_float`, `toggle_float` / `toggle`, `pick` / `devices`, `resize_float`, `boot`, `shutdown`, `button`, `rotate`, `type`, `screenshot`, `heal`), or set `bindings = true` for defaults (`alt+cmd+s`, `alt+cmd+f`, `alt+cmd+h`, `alt+cmd+r`).
+Bind any action via `keys = { <short_name> = "<key>" }` (`stream`, `stream_float`, `browser`, `toggle_float` / `toggle`, `pick` / `devices`, `resize_float`, `boot`, `shutdown`, `button`, `rotate`, `type`, `screenshot`, `heal`), or set `bindings = true` for defaults (`alt+cmd+s`, `alt+cmd+f`, `alt+cmd+h`, `alt+cmd+r`).
 
 ## In-Pane Controls
 
@@ -155,6 +156,9 @@ In terminals that support bracketed paste, terminal pastes up to 1 MiB are sent 
   device_set      = nil,                        -- optional custom CoreSimulator device-set path
   device          = nil,                        -- optional default simulator name or UDID
   remote          = "auto",                     -- "auto" | true | false (uses rex.exec.session remotely)
+  adaptive        = true,                       -- lower FPS and output resolution under sustained load
+  bands           = false,                      -- experimental partial updates for zlib and raw
+  browser_port    = 8421,                       -- existing loopback server for baguette_browser
   fps             = 30,                         -- 1..120
   quality         = 0.85,                       -- JPEG quality (0.0..1.0)
   scale           = 2,                          -- baguette downscale divisor (1 = native, 2 = half)
@@ -169,13 +173,20 @@ In terminals that support bracketed paste, terminal pastes up to 1 MiB are sent 
 }
 ```
 
+## Streaming performance
+
+The streamer skips identical JPEGs and keeps only the latest waiting frame. Encoding and terminal writes run separately from keyboard and mouse handling. The HUD counts new frames submitted for display, so a static screen can show **idle** while the stream is connected.
+
+- **Adaptive mode** treats your FPS setting as a ceiling. When encoding and terminal writes repeatedly exceed the frame budget, the streamer lowers the requested FPS, then reduces output resolution while preserving pane size and touch coordinates. It steps back up after sustained headroom. Use `adaptive = false` or `--no-adaptive` to disable this.
+- **Partial updates** are useful when most of the screen stays still, such as typing into a form. Set `bands = true` or pass `--bands` to split raw or zlib frames into up to eight horizontal images and resend only changed bands. PNG always uses full frames. Leave this off if you see seams or if most of the screen changes on every frame.
+
 ## Remote Rex & iPad Tips
 
 - **Remote Mac → Mac host**: Rex for Mac loads Command Palette actions and keybindings from the **client Mac's** `~/.config/rex/init.lua`. Install `rex-baguette` on both the host Mac (where simulators run) and the client Mac. With `remote = "auto"`, the client plugin automatically runs `baguette` on the session host via `rex.exec.session` and streams Kitty graphics over Tailscale/SSH.
 - **Clipboard and bindings live on the host**: In a remote session the streamer runs on the host Mac, so `p` pastes the **host's** clipboard (use `baguette_type` to send text from the client), and a simulator picked with the in-pane switcher is remembered in the host's `sessions.json`. Use `baguette_pick_device` when you want the client to remember the choice.
 - **Paths on the host**: `~/` in `baguette_bin`, `streamer_bin`, `device_set`, and screenshot paths is expanded on the host, not the client.
 - **Rex for iPad**: To prevent taps on the simulator pane from popping open the iPad on-screen keyboard, enable **Settings → Keyboard → Open Keyboard Manually** in Rex for iPad.
-- **Need locked 60 fps in a browser instead?** Run `baguette serve` on the host Mac and run `rex open http://localhost:8421/devices`—Rex automatically forwards port `8421` to your client browser for hardware H.264/WebRTC streaming.
+- **Optional browser view** — Start `baguette serve --host 127.0.0.1` on the simulator host, then run `rex do baguette_browser` to open the selected device in your browser. The action uses `rex open` in remote sessions. The server stays under your control. Stop it with Ctrl+C when finished. Forwarding the page alone does not guarantee WebRTC media connectivity. The in-pane streamer needs no HTTP server.
 
 ## Standalone CLI
 

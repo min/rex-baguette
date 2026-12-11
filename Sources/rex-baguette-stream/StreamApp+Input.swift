@@ -205,6 +205,7 @@ extension StreamApp {
             bridge.sendButton(button: btn.0); setStatus(message: btn.1, clearAfter: 1.5)
         } else if char == "f" {
             currentFPS = currentFPS < 20 ? 30 : (currentFPS < 45 ? 60 : 15)
+            pacing = FramePacing()
             bridge.setFPS(fps: currentFPS); setStatus(message: "Target FPS: \(currentFPS)", clearAfter: 2.0)
         } else if char == "?" {
             showHelp.toggle(); redrawStatusBar()

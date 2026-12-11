@@ -13,6 +13,8 @@ struct CLIConfig {
     var scale = 2
     var maxDim = 1400
     var maxDisplayScale = 1.5
+    var adaptive = true
+    var bands = false
     var quantize = false
     var codec: KittyCodec = .zlib
     var mouseMode = "auto"
@@ -100,6 +102,8 @@ struct CLIConfig {
           --scale <1-4>          Baguette downscale divisor (default: 2)
           --max-scale <FLOAT>    Max display scale multiplier; 0 = fill pane (default: 1.5)
           --max-dim <PX>         Max render pixel dimension (240–2000, default: 1400)
+          --no-adaptive          Keep FPS and resolution fixed under load
+          --bands                Send only changed horizontal bands (raw/zlib)
           --quantize             Enable RGB565 LSB noise quantization for smaller zlib payloads
           --codec <MODE>         Kitty payload codec: zlib | raw | png (default: zlib)
           --mouse <MODE>         Mouse mode: auto | pixel | cell (default: auto)
@@ -113,6 +117,12 @@ struct CLIConfig {
         let arg = args[index]
         if arg == "-h" || arg == "--help" {
             printUsage(stream: stdout); exit(0)
+        }
+        if arg == "--no-adaptive" {
+            config.adaptive = false; return index
+        }
+        if arg == "--bands" {
+            config.bands = true; return index
         }
         if arg == "--quantize" {
             config.quantize = true; return index

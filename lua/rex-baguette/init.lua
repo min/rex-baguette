@@ -6,6 +6,7 @@ local M, config, unpack = {}, {}, table.unpack or unpack
 local ROOT = debug.getinfo(1, "S").source:gsub("^@", ""):match("^(.*)/lua/[^/]+/[^/]+$") or "."
 local DEFAULT_CONFIG = {
   baguette_bin = nil, streamer_bin = nil, device_set = nil, device = nil,
+  adaptive = true, bands = false, browser_port = 8421,
   remote = "auto", fps = 30, quality = 0.85, scale = 2, max_scale = 1.5, codec = "zlib", mouse = "auto",
   split_direction = "horizontal", split_side = "after", split_ratio = 0.68,
   float_bounds = { 0.66, 0.04, 0.32, 0.92 }, keys = nil, bindings = false,
@@ -274,6 +275,8 @@ local function build_stream_layout(ctx, sim, opts)
     cmd[#cmd + 1], cmd[#cmd + 2] = "--baguette", config.baguette_bin
   end
   append_device_set(cmd, is_remote)
+  if config.adaptive == false then cmd[#cmd + 1] = "--no-adaptive" end
+  if config.bands then cmd[#cmd + 1] = "--bands" end
   if not sim._booted then cmd[#cmd + 1] = "--boot" end
 
   if is_remote and not nonempty(config.streamer_bin) then
@@ -359,7 +362,7 @@ local FLOAT_PRESET_ITEMS = to_items({
   { "large", "Large (44% width)" }, { "wide", "Wide / Landscape" },
 })
 local ACTION_FOR_KEY = {
-  stream = "baguette_stream", stream_float = "baguette_stream_float",
+  browser = "baguette_browser", stream = "baguette_stream", stream_float = "baguette_stream_float",
   toggle_float = "baguette_toggle_float", toggle = "baguette_toggle_float",
   pick = "baguette_pick_device", devices = "baguette_pick_device",
   boot = "baguette_boot", shutdown = "baguette_shutdown", button = "baguette_button", rotate = "baguette_rotate",
@@ -440,6 +443,25 @@ local function register_actions()
       if sim then open_stream_pane(ctx, sim, "float", {}) end
     end,
   })
+  sim_action({ name = "baguette_browser", title = "Baguette: Open Simulator in Browser",
+    description = "Open this simulator on an existing loopback baguette serve instance",
+    keywords = "ios simulator browser webrtc" },
+    { title = "Open Simulator in Browser", filter = "all" },
+    function(ctx, _, sim)
+      local port = tonumber(config.browser_port)
+      if not port or port < 1 or port > 65535 or port % 1 ~= 0 or not sim.udid:match("^[%w%-]+$") then
+        return { ok = false, error = "Invalid browser port or simulator ID" }
+      end
+      local url = string.format("http://localhost:%d/devices/%s", port, sim.udid)
+      local res, err
+      if should_use_session_host(ctx) then
+        res, err = rex.exec.session({ "rex", "open", url }, { block = ctx.block_id, timeout = 10 })
+      else
+        res, err = rex.exec({ "/usr/bin/open", url }, { timeout = 10 })
+      end
+      if not res or not res.ok then return { ok = false, error = err or "Could not open simulator URL" } end
+      return { ok = true, url = url }
+    end)
   sim_action({ name = "baguette_boot", title = "Baguette: Boot Simulator…",
     description = "Boot a shutdown iOS simulator headlessly via Baguette", keywords = "ios simulator boot start headless" },
     { title = "Boot Simulator", filter = "shutdown", pick_when_implicit = true, no_fallback = true },

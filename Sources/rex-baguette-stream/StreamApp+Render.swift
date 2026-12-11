@@ -3,6 +3,8 @@ import RexBaguetteCore
 
 extension StreamApp {
     func launchBootstrap(activeBridge: BaguetteBridge, generation: Int, deviceName: String, boot: Bool) {
+        let fps = currentFPS
+        let scale = currentStreamScale
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             if boot {
@@ -24,12 +26,11 @@ extension StreamApp {
             attachBridgeCallbacks(activeBridge: activeBridge, generation: generation)
             activeBridge.startInput()
             do {
-                try activeBridge.startStream(fps: currentFPS, quality: config.quality, scale: currentStreamScale)
+                try activeBridge.startStream(fps: fps, quality: config.quality, scale: scale)
                 onRender(generation: generation) { app in
+                    if fps != app.currentFPS { activeBridge.setFPS(fps: app.currentFPS) }
+                    if scale != app.currentStreamScale { activeBridge.setScale(scale: app.currentStreamScale) }
                     app.setStatus(message: "Streaming \(deviceName)", clearAfter: 2.0)
-                    if !app.devicePicker.isOpen {
-                        app.redrawStatusBar()
-                    }
                 }
             } catch {
                 onRender(generation: generation) { app in
@@ -64,43 +65,10 @@ extension StreamApp {
     func currentStatusBarState(overrideMessage: String? = nil, showHelpOverride: Bool? = nil) -> StatusBarState {
         StatusBarState(
             cols: terminalGeom.cols, row: terminalGeom.rows, deviceName: currentDeviceName,
-            mode: inputMode, fps: measuredFPS, targetFPS: currentFPS, displayScale: currentDisplayScale,
+            mode: inputMode, fps: measuredFPS, targetFPS: pacing.fps(target: currentFPS),
+            displayScale: currentDisplayScale,
             statusMessage: overrideMessage ?? statusMessage, showHelp: showHelpOverride ?? showHelp
         )
-    }
-
-    func renderJPEG(jpeg: Data, forceClear: Bool) {
-        guard let decoded = encoder.decodeJPEG(data: jpeg) else { return }
-        lastRenderedJPEG = jpeg
-        if !hasQueriedDeviceDims, !hasFallbackDeviceDims {
-            hasFallbackDeviceDims = true
-            deviceDims = SimulatorDimensions.estimated(
-                frameWidth: decoded.width, frameHeight: decoded.height, streamScale: currentStreamScale
-            )
-        }
-        let maxDim = (currentDisplayScale <= 0 || currentDisplayScale > 1.5) ? max(config.maxDim, 2000) : config.maxDim
-        let newLayout = ViewportLayout.compute(input: ViewportComputeInput(
-            terminal: terminalGeom, frameWidth: decoded.width, frameHeight: decoded.height,
-            deviceWidth: deviceDims.width, deviceHeight: deviceDims.height,
-            statusBarRows: 1, maxRenderDimension: maxDim, maxDisplayScale: currentDisplayScale
-        ))
-        let layoutChanged = currentLayout != newLayout
-        currentLayout = newLayout
-        guard let kitty = encoder.encodeFrame(
-            image: decoded.image, layout: newLayout, codec: config.codec, quantize: config.quantize
-        ) else { return }
-
-        let now = recordFrameTimestamp()
-        var out = Data()
-        if forceClear || layoutChanged {
-            out.append(contentsOf: "\u{1B}_Ga=d,d=A,q=2\u{1B}\\\u{1B}[2J".utf8)
-        }
-        out.append(kitty)
-        if forceClear || layoutChanged || (now - lastStatusBarUpdate) >= 0.25 {
-            lastStatusBarUpdate = now
-            out.append(statusBar.render(state: currentStatusBarState()))
-        }
-        writeStdout(data: out)
     }
 
     func renderSplash(message: String) {
@@ -151,37 +119,7 @@ extension StreamApp {
         }
     }
 
-    private func enqueueFrame(jpeg: Data, generation: Int) {
-        let shouldSchedule: Bool = frameLock.withLock {
-            pendingJPEG = jpeg
-            pendingGeneration = generation
-            guard !isRenderingFrame else { return false }
-            isRenderingFrame = true
-            return true
-        }
-        if shouldSchedule {
-            renderQueue.async { [weak self] in self?.renderPendingFrame() }
-        }
-    }
-
-    /// Renders one frame then yields `renderQueue` so input events are never starved over slow links.
-    private func renderPendingFrame() {
-        let item: (Data, Int)? = frameLock.withLock {
-            guard let jpeg = pendingJPEG else { isRenderingFrame = false; return nil }
-            pendingJPEG = nil
-            return (jpeg, pendingGeneration)
-        }
-        guard let (jpeg, generation) = item else { return }
-        if bridgeGeneration == generation {
-            lastRenderedJPEG = jpeg
-            if !devicePicker.isOpen {
-                renderJPEG(jpeg: jpeg, forceClear: false)
-            }
-        }
-        renderQueue.async { [weak self] in self?.renderPendingFrame() }
-    }
-
-    private func recordFrameTimestamp() -> CFAbsoluteTime {
+    func recordFrameTimestamp() -> CFAbsoluteTime {
         let now = CFAbsoluteTimeGetCurrent()
         frameTimestamps.append(now)
         frameTimestamps.removeAll { now - $0 > 1.0 }

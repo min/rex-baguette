@@ -1,1282 +1,526 @@
 -- rex-baguette: Rex plugin for live iOS simulator streaming via Baguette + Kitty graphics.
---
--- Works with Amber (https://github.com/rawnly/amber):
---   { "min/rex-baguette", opts = { keys = { stream = "alt+cmd+s", toggle_float = "alt+cmd+f" } } }
---
--- Or directly via dofile() after git clone:
---   dofile(os.getenv("HOME") .. "/.local/share/rex-baguette/lua/rex-baguette/init.lua").setup({
---     keys = { stream = "alt+cmd+s", toggle_float = "alt+cmd+f" },
---   })
+-- Amber:  { "min/rex-baguette", opts = { keys = { stream = "alt+cmd+s", toggle_float = "alt+cmd+f" } } }
+-- Direct: dofile(os.getenv("HOME") .. "/.local/share/rex-baguette/lua/rex-baguette/init.lua").setup({ ... })
 
-local M = {}
-
--- This file is <repo>/lua/rex-baguette/init.lua; launcher is <repo>/bin/rex-baguette.
+local M, config, unpack = {}, {}, table.unpack or unpack
 local ROOT = debug.getinfo(1, "S").source:gsub("^@", ""):match("^(.*)/lua/[^/]+/[^/]+$") or "."
-
 local DEFAULT_CONFIG = {
-  baguette_bin    = nil, -- auto-detected locally; "baguette" on remote session hosts
-  streamer_bin    = nil, -- defaults to <repo>/bin/rex-baguette (auto-builds on first run)
-  device_set      = nil, -- optional custom CoreSimulator device set
-  device          = nil, -- optional default simulator name or UDID
-  remote          = "auto", -- "auto" | true | false
-  fps             = 30,
-  quality         = 0.85,
-  scale           = 2,
-  max_scale       = 1.5, -- cap displayed device size to 1.5x logical points (0 = fill pane)
-  codec           = "zlib", -- "zlib" | "raw" | "png"
-  mouse           = "auto", -- "auto" | "pixel" | "cell"
-  split_direction = "horizontal", -- "horizontal" (side-by-side) | "vertical"
-  split_side      = "after",      -- "after" (right/bottom) | "before"
-  split_ratio     = 0.68,         -- fraction given to existing pane (0.32 for sim)
-  float_bounds    = { 0.66, 0.04, 0.32, 0.92 },
-  keys            = nil,   -- table of short action -> key, e.g. { stream = "alt+cmd+s", toggle_float = "alt+cmd+f" }
-  bindings        = false, -- legacy alias: true (defaults) | table | false
+  baguette_bin = nil, streamer_bin = nil, device_set = nil, device = nil,
+  remote = "auto", fps = 30, quality = 0.85, scale = 2, max_scale = 1.5, codec = "zlib", mouse = "auto",
+  split_direction = "horizontal", split_side = "after", split_ratio = 0.68,
+  float_bounds = { 0.66, 0.04, 0.32, 0.92 }, keys = nil, bindings = false,
 }
+local DEFAULT_BINDINGS = { stream = "alt+cmd+s", toggle_float = "alt+cmd+f", button = "alt+cmd+h", rotate = "alt+cmd+r" }
+local REMOTE_PROBE = table.concat({
+  'for p in "$(command -v rex-baguette-stream 2>/dev/null || true)"',
+  '"$HOME/.local/share/rex-baguette/bin/rex-baguette"',
+  '"$HOME/.local/share/rex/amber/plugins/rex-baguette/bin/rex-baguette"',
+  '"$HOME/.local/bin/rex-baguette-stream"; do [ -n "$p" ] && [ -x "$p" ] && exec "$p" "$@"; done;',
+  'echo "rex-baguette not found on host; install rex-baguette on the host Mac" >&2; exit 1',
+}, " ")
 
-local DEFAULT_BINDINGS = {
-  stream       = "alt+cmd+s",
-  toggle_float = "alt+cmd+f",
-  button       = "alt+cmd+h",
-  rotate       = "alt+cmd+r",
-}
-
-local config = {}
-
-local function file_exists(path)
-  if not path or path == "" then return false end
-  local f = io.open(path, "r")
-  if f then
-    f:close()
-    return true
-  end
-  return false
-end
-
-local function read_file(path)
-  if not path or path == "" then return nil end
-  local f = io.open(path, "r")
-  if not f then return nil end
-  local content = f:read("*a")
-  f:close()
-  return content
-end
-
-local function expand_home(path)
-  if not path then return nil end
-  if path:sub(1, 2) == "~/" then
-    local home = os.getenv("HOME") or ""
-    return home .. path:sub(2)
-  end
-  return path
-end
-
-local function shell_quote(s)
-  return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
-end
-
--- Quotes an argument for a command line that runs on the session host. A leading `~/` becomes
--- "$HOME"/ so paths such as ~/Desktop/shot.jpg resolve there; plain single quotes would hand
--- the tilde to the program literally.
+local function nonempty(s) return type(s) == "string" and s ~= "" end
+local function expand_home(p) return (type(p) == "string" and p:sub(1, 2) == "~/") and ((os.getenv("HOME") or "") .. p:sub(2)) or p end
+local function shell_quote(s) return "'" .. tostring(s):gsub("'", "'\\''") .. "'" end
 local function shell_quote_remote(s)
   s = tostring(s)
   if s == "~" then return '"$HOME"' end
-  if s:sub(1, 2) == "~/" then
-    return '"$HOME"' .. shell_quote(s:sub(2))
+  return s:sub(1, 2) == "~/" and ('"$HOME"' .. shell_quote(s:sub(2))) or shell_quote(s)
+end
+local function read_file(path)
+  local f = nonempty(path) and io.open(path, "r") or nil
+  if not f then return nil end
+  local text = f:read("*a"); f:close()
+  return text
+end
+local function first_existing(paths)
+  for _, p in ipairs(paths) do
+    local f = nonempty(p) and io.open(p, "r") or nil
+    if f then f:close(); return p end
   end
-  return shell_quote(s)
 end
 
-local function shell_join(argv, quote)
-  quote = quote or shell_quote
-  local parts = {}
-  for _, a in ipairs(argv) do
-    table.insert(parts, quote(a))
-  end
-  return table.concat(parts, " ")
+local function find_local_baguette()
+  if nonempty(config.baguette_bin) then return expand_home(config.baguette_bin) end
+  local h = os.getenv("HOME") or ""
+  return first_existing({ "/opt/homebrew/bin/baguette", "/usr/local/bin/baguette", h .. "/.local/bin/baguette" })
 end
 
-local function find_local_baguette_bin()
-  if config.baguette_bin and config.baguette_bin ~= "" then
-    local p = expand_home(config.baguette_bin)
-    if file_exists(p) then return p end
-    return p
-  end
-  local home = os.getenv("HOME") or ""
-  local candidates = {
-    "/opt/homebrew/bin/baguette",
-    "/usr/local/bin/baguette",
-    home .. "/.local/bin/baguette",
-  }
-  for _, p in ipairs(candidates) do
-    if file_exists(p) then return p end
-  end
-  return nil
+local function resolve_bin(key, fallback, local_candidates, is_remote)
+  if is_remote then return nonempty(config[key]) and config[key] or fallback end
+  if nonempty(config[key]) then return expand_home(config[key]) end
+  return first_existing(local_candidates) or fallback
 end
 
-local function resolve_baguette_bin(is_remote)
-  if is_remote then
-    if config.baguette_bin and config.baguette_bin ~= "" then
-      return config.baguette_bin
-    end
-    return "baguette"
-  end
-  return find_local_baguette_bin() or "baguette"
-end
-
-local function resolve_streamer_bin(is_remote)
-  if is_remote then
-    if config.streamer_bin and config.streamer_bin ~= "" then
-      return config.streamer_bin
-    end
-    return "rex-baguette-stream"
-  end
-  if config.streamer_bin and config.streamer_bin ~= "" then
-    return expand_home(config.streamer_bin)
-  end
-  local repo_launcher = ROOT .. "/bin/rex-baguette"
-  if file_exists(repo_launcher) then
-    return repo_launcher
-  end
-  local home = os.getenv("HOME") or ""
-  local candidates = {
-    home .. "/.local/bin/rex-baguette-stream",
-    "/opt/homebrew/bin/rex-baguette-stream",
-    "/usr/local/bin/rex-baguette-stream",
-  }
-  for _, p in ipairs(candidates) do
-    if file_exists(p) then return p end
-  end
-  return "rex-baguette-stream"
-end
-
--- Determines whether baguette commands should execute on the session's host
--- (via rex.exec.session) rather than the local client machine (via rex.exec).
 local function should_use_session_host(ctx)
-  if config.remote == true then return true end
-  if config.remote == false then return false end
-  if ctx and type(ctx.server) == "string" and ctx.server ~= "" and rex.servers then
-    local others = rex.servers()
-    if type(others) == "table" then
-      for _, label in ipairs(others) do
-        if label == ctx.server then
-          return true
-        end
-      end
-    end
+  if type(config.remote) == "boolean" then return config.remote end
+  if ctx and nonempty(ctx.server) and rex.servers then
+    for _, label in ipairs(rex.servers() or {}) do if label == ctx.server then return true end end
   end
-  if not find_local_baguette_bin() then
-    return true
-  end
-  return false
+  return not find_local_baguette()
 end
 
-local function with_device_set(argv, is_remote)
-  if config.device_set and config.device_set ~= "" then
-    table.insert(argv, "--device-set")
-    table.insert(argv, is_remote and config.device_set or expand_home(config.device_set))
+local function append_device_set(argv, is_remote)
+  if nonempty(config.device_set) then
+    argv[#argv + 1] = "--device-set"
+    argv[#argv + 1] = is_remote and config.device_set or expand_home(config.device_set)
   end
   return argv
 end
 
--- Runs a baguette subcommand either locally (rex.exec) or on the session host (rex.exec.session).
 local function exec_baguette(ctx, sub_argv, opts)
   opts = opts or {}
   local is_remote = should_use_session_host(ctx)
-  local argv = { resolve_baguette_bin(is_remote) }
-  for _, a in ipairs(sub_argv) do
-    table.insert(argv, a)
-  end
-  with_device_set(argv, is_remote)
+  local h = os.getenv("HOME") or ""
+  local bin = resolve_bin("baguette_bin", "baguette",
+    { "/opt/homebrew/bin/baguette", "/usr/local/bin/baguette", h .. "/.local/bin/baguette" }, is_remote)
+  local argv = append_device_set({ bin, unpack(sub_argv) }, is_remote)
 
   if not is_remote then
-    local res, err = rex.exec(argv, {
-      timeout = opts.timeout or 15,
-      stdin   = opts.stdin,
-      stderr  = false,
-    })
-    if not res then return nil, err end
-    return { ok = res.ok, code = res.code, output = res.stdout or "" }, nil
+    local res, err = rex.exec(argv, { timeout = opts.timeout or 15, stdin = opts.stdin, stderr = false })
+    return res and { ok = res.ok, code = res.code, output = res.stdout or "" } or nil, err
   end
-
-  local env = {}
-  local sh_cmd
-  if opts.stdin then
-    env.REX_BAGUETTE_STDIN = opts.stdin
-    sh_cmd = 'printf %s "$REX_BAGUETTE_STDIN" | ' .. shell_join(argv, shell_quote_remote) .. ' 2>/dev/null'
-  else
-    sh_cmd = shell_join(argv, shell_quote_remote) .. ' 2>/dev/null'
-  end
-
-  local res, err = rex.exec.session({ "sh", "-c", sh_cmd }, {
-    block   = ctx and ctx.block_id or nil,
-    env     = env,
-    timeout = opts.timeout or 15,
+  local quoted = {}
+  for i, a in ipairs(argv) do quoted[i] = shell_quote_remote(a) end
+  local env, cmd = {}, table.concat(quoted, " ") .. " 2>/dev/null"
+  if opts.stdin then env.REX_BAGUETTE_STDIN = opts.stdin; cmd = 'printf %s "$REX_BAGUETTE_STDIN" | ' .. cmd end
+  local res, err = rex.exec.session({ "sh", "-c", cmd }, {
+    block = ctx and ctx.block_id or nil, env = env, timeout = opts.timeout or 15,
   })
-  if not res then return nil, err end
-  return { ok = res.ok, code = res.code, output = res.output or "" }, nil
+  return res and { ok = res.ok, code = res.code, output = res.output or "" } or nil, err
 end
 
-local function extract_json_object(text)
-  if not text or text == "" then return nil end
-  local start_idx = text:find("{")
-  if not start_idx then return nil end
-  local after_close = text:match(".*%}()")
-  if not after_close then return text:sub(start_idx) end
-  return text:sub(start_idx, after_close - 1)
-end
-
--- MARK: Per-Session Sticky Binding Store (~/.cache/rex-baguette/sessions.json)
+-- MARK: Per-Session Binding Store & Smart 4-Tier Matching
 
 local function session_store_path()
   local xdg = os.getenv("XDG_CACHE_HOME")
-  local base = (xdg and xdg ~= "") and xdg or ((os.getenv("HOME") or "/tmp") .. "/.cache")
-  return base .. "/rex-baguette/sessions.json"
+  return (nonempty(xdg) and xdg or ((os.getenv("HOME") or "/tmp") .. "/.cache")) .. "/rex-baguette/sessions.json"
 end
 
 local function load_session_store()
   local text = read_file(session_store_path())
-  if not text or text == "" then return {} end
-  local decoded = rex.json.decode(text)
-  if type(decoded) == "table" then return decoded end
-  return {}
+  local decoded = nonempty(text) and rex.json.decode(text) or nil
+  return type(decoded) == "table" and decoded or {}
 end
 
 local function get_session_binding(session_id)
-  if not session_id or session_id == "" then return nil end
-  local store = load_session_store()
-  local entry = store[session_id]
-  if type(entry) == "table" and type(entry.udid) == "string" and entry.udid ~= "" then
-    return entry
-  end
-  return nil
+  local entry = nonempty(session_id) and load_session_store()[session_id] or nil
+  return (type(entry) == "table" and nonempty(entry.udid)) and entry or nil
 end
 
 local function save_session_binding(session_id, sim)
-  if not session_id or session_id == "" or not sim or not sim.udid then return end
+  if not nonempty(session_id) or not sim or not sim.udid then return end
   local path = session_store_path()
   local dir = path:match("^(.*)/[^/]+$")
-  if dir and dir ~= "" then
-    rex.exec({ "/bin/mkdir", "-p", dir }, { timeout = 5, stdout = false, stderr = false })
-  end
+  if nonempty(dir) then rex.exec({ "/bin/mkdir", "-p", dir }, { timeout = 5, stdout = false, stderr = false }) end
   local store = load_session_store()
-  store[session_id] = {
-    udid = sim.udid,
-    name = sim.name or sim.udid:sub(1, 8),
-  }
+  store[session_id] = { udid = sim.udid, name = sim.name or sim.udid:sub(1, 8) }
   local encoded = rex.json.encode(store, { indent = true })
-  if not encoded then return end
-  local f = io.open(path, "w")
-  if f then
-    f:write(encoded .. "\n")
-    f:close()
-  end
+  local f = encoded and io.open(path, "w")
+  if f then f:write(encoded .. "\n"); f:close() end
 end
-
--- MARK: Simulator Listing & Smart Matching
 
 local function list_simulators(ctx)
   local res, err = exec_baguette(ctx, { "list", "--json" }, { timeout = 15 })
-  if not res then
-    return nil, "Failed to run baguette: " .. tostring(err)
-  end
-  if not res.ok then
-    return nil, "baguette list exited with status " .. tostring(res.code)
-  end
-  local json_text = extract_json_object(res.output) or res.output
+  if not res then return nil, "Failed to run baguette: " .. tostring(err) end
+  if not res.ok then return nil, "baguette list exited with status " .. tostring(res.code) end
+  local s, e = res.output:find("{"), res.output:match(".*%}()")
+  local json_text = s and (e and res.output:sub(s, e - 1) or res.output:sub(s)) or res.output
   local decoded, derr = rex.json.decode(json_text)
-  if not decoded then
-    return nil, "Failed to decode baguette list JSON: " .. tostring(derr)
-  end
+  if not decoded then return nil, "Failed to decode baguette list JSON: " .. tostring(derr) end
 
-  local running = decoded.running or {}
-  local available = decoded.available or {}
-  local by_udid = {}
-  local all = {}
-
-  for _, s in ipairs(running) do
-    if s.udid and not by_udid[s.udid] then
-      s._booted = true
-      by_udid[s.udid] = s
-      table.insert(all, s)
+  local running, available, by_udid, all = decoded.running or {}, decoded.available or {}, {}, {}
+  for _, pair in ipairs({ { running, true }, { available, false } }) do
+    for _, sim in ipairs(pair[1]) do
+      if sim.udid and not by_udid[sim.udid] then
+        sim._booted = pair[2] or (sim.state == "Booted")
+        by_udid[sim.udid], all[#all + 1] = sim, sim
+      end
     end
   end
-  for _, s in ipairs(available) do
-    if s.udid and not by_udid[s.udid] then
-      s._booted = (s.state == "Booted")
-      by_udid[s.udid] = s
-      table.insert(all, s)
-    end
-  end
-
-  return {
-    running   = running,
-    available = available,
-    all       = all,
-    by_udid   = by_udid,
-  }, nil
+  return { running = running, available = available, all = all, by_udid = by_udid }, nil
 end
 
--- Matches a query (UDID, UDID prefix, exact name, or substring name) against simulators.
--- Prefers booted simulators when multiple entries match.
 local function match_simulator(data, query, exact_only)
-  if not data or not query or query == "" then return nil end
-  local q = tostring(query):lower()
-
-  -- 1. Exact UDID
+  if not data or not nonempty(query) then return nil end
   if data.by_udid[query] then return data.by_udid[query] end
-  for _, s in ipairs(data.all) do
-    if s.udid and s.udid:lower() == q then return s end
+  local q = query:lower()
+  local passes = {
+    function(s) return s.udid and s.udid:lower() == q end,
+    function(s) return s.name and s.name:lower() == q end,
+  }
+  if not exact_only then
+    passes[3] = function(s) return s.udid and s.udid:lower():sub(1, #q) == q end
+    passes[4] = function(s) return s.name and s.name:lower():find(q, 1, true) ~= nil end
   end
-
-  -- 2. Exact name (case-insensitive; data.all has booted sims first)
-  for _, s in ipairs(data.all) do
-    if s.name and s.name:lower() == q then return s end
+  for _, pred in ipairs(passes) do
+    for _, s in ipairs(data.all) do if pred(s) then return s end end
   end
-
-  if exact_only then return nil end
-
-  -- 3. UDID prefix
-  for _, s in ipairs(data.all) do
-    if s.udid and s.udid:lower():sub(1, #q) == q then return s end
-  end
-
-  -- 4. Substring name match
-  for _, s in ipairs(data.all) do
-    if s.name and s.name:lower():find(q, 1, true) then return s end
-  end
-
-  return nil
 end
 
-local function get_focused_pwd(ctx)
-  if not ctx or not ctx.block_id then return nil end
-  local res = rex.block.call("com.superlogical.terminal", "pwd", { block_id = ctx.block_id })
-  if type(res) == "table" and type(res.pwd) == "string" and res.pwd ~= "" then
-    return res.pwd
-  end
-  return nil
-end
-
-local function get_session_label(ctx)
-  local view = rex.session.view{ session_id = ctx and ctx.session_id or nil }
-  if type(view) == "table" then
-    if type(view.label) == "string" and view.label ~= "" then
-      return view.label
-    end
-    if type(view.session) == "table" and type(view.session.label) == "string" and view.session.label ~= "" then
-      return view.session.label
-    end
-  end
-  return nil
-end
-
--- Walks up from pwd (up to 4 parents) looking for `.rex-baguette.json`.
 local function read_project_config(pwd)
-  if not pwd or pwd == "" then return nil end
+  if not nonempty(pwd) then return nil end
   local dir = pwd:gsub("/+$", "")
   for _ = 1, 5 do
     if dir == "" then break end
     local text = read_file(dir .. "/.rex-baguette.json")
-    if text then
-      local obj = rex.json.decode(text)
-      if type(obj) == "table" then
-        return obj
-      end
-    end
+    local obj = text and rex.json.decode(text) or nil
+    if type(obj) == "table" then return obj end
     local parent = dir:match("^(.*)/[^/]+$")
     if not parent or parent == dir then break end
     dir = parent
   end
-  return nil
 end
 
--- Whether a simulator satisfies an action's "all" | "running" | "shutdown" filter.
 local function matches_filter(sim, filter)
-  if filter == "running" then return sim._booted == true end
-  if filter == "shutdown" then return not sim._booted end
-  return true
+  return (filter == "running" and sim._booted == true) or (filter == "shutdown" and not sim._booted) or filter == "all"
 end
 
--- Opens rex.ui.pick for simulator selection.
 -- Must be called directly from an action's run() (never inside pcall).
--- When the picker itself is unavailable (older Rex) and `allow_fallback` is set, falls back to
--- the session's bound simulator or the first booted one. Actions that change simulator state
--- pass false, so they never act on a simulator the user did not choose.
 local function pick_simulator_ui(ctx, data, title, filter, allow_fallback)
-  local bound = get_session_binding(ctx and ctx.session_id or nil)
-  local items = {}
-  local seen = {}
-
-  if filter == "all" or filter == "running" then
-    for _, sim in ipairs(data.running) do
-      if sim.udid and not seen[sim.udid] then
-        seen[sim.udid] = true
-        local is_cur = bound and bound.udid == sim.udid
-        table.insert(items, {
-          id       = sim.udid,
-          title    = (sim.name or sim.udid) .. (is_cur and " (session)" or ""),
-          subtitle = (sim.runtime or "iOS") .. " · " .. sim.udid:sub(1, 8),
-          icon     = "star",
-          detail   = "Booted",
-        })
-      end
+  local bound, items = get_session_binding(ctx and ctx.session_id or nil), {}
+  for _, sim in ipairs(data.all) do
+    if sim.udid and matches_filter(sim, filter) then
+      items[#items + 1] = {
+        id = sim.udid,
+        title = (sim.name or sim.udid) .. ((bound and bound.udid == sim.udid) and " (session)" or ""),
+        subtitle = (sim.runtime or "iOS") .. " · " .. sim.udid:sub(1, 8),
+        icon = sim._booted and "star" or "terminal",
+        detail = sim._booted and "Booted" or (sim.state or "Shutdown"),
+      }
     end
   end
+  if #items == 0 then rex.log("warn", "rex-baguette: no matching simulators found"); return nil, "no matching simulators found" end
 
-  if filter == "all" or filter == "shutdown" then
-    for _, sim in ipairs(data.available) do
-      -- `available` also lists booted simulators; by_udid carries the merged boot state.
-      local known = sim.udid and data.by_udid[sim.udid]
-      local hidden = filter == "shutdown" and known and known._booted
-      if sim.udid and not seen[sim.udid] and not hidden then
-        seen[sim.udid] = true
-        local is_cur = bound and bound.udid == sim.udid
-        table.insert(items, {
-          id       = sim.udid,
-          title    = (sim.name or sim.udid) .. (is_cur and " (session)" or ""),
-          subtitle = (sim.runtime or "iOS") .. " · " .. sim.udid:sub(1, 8),
-          icon     = "terminal",
-          detail   = sim.state or "Shutdown",
-        })
-      end
-    end
-  end
-
-  if #items == 0 then
-    rex.log("warn", "rex-baguette: no matching simulators found")
-    return nil, "no matching simulators found"
-  end
-
-  local udid, why
+  local udid, why = nil, "unsupported"
   if rex.ui and rex.ui.pick then
-    udid, why = rex.ui.pick{
-      title       = title,
-      placeholder = "Filter simulators by name or runtime…",
-      items       = items,
-    }
-  else
-    why = "unsupported"
+    udid, why = rex.ui.pick{ title = title, placeholder = "Filter simulators by name or runtime…", items = items }
   end
-
-  if not udid then
-    if why ~= "cancelled" and why ~= "timeout" then
-      if allow_fallback then
-        local bound_sim = bound and data.by_udid[bound.udid]
-        if bound_sim and matches_filter(bound_sim, filter) then
-          return bound_sim, nil
-        end
-        if filter ~= "shutdown" and data.running[1] then
-          return data.running[1], nil
-        end
-      end
-      rex.log("warn", "rex-baguette: simulator picker unavailable (" .. tostring(why)
-        .. "); pass udid=... or device=... instead")
+  if udid then return data.by_udid[udid], nil end
+  if why ~= "cancelled" and why ~= "timeout" then
+    if allow_fallback then
+      local bound_sim = bound and data.by_udid[bound.udid]
+      if bound_sim and matches_filter(bound_sim, filter) then return bound_sim, nil end
+      if filter ~= "shutdown" and data.running[1] then return data.running[1], nil end
     end
-    return nil, why
+    rex.log("warn", "rex-baguette: simulator picker unavailable (" .. tostring(why) .. "); pass udid=... or device=... instead")
   end
-  return data.by_udid[udid], nil
+  return nil, why
 end
 
--- 4-tier smart simulator resolver for a Rex session:
---   1. Explicit args.udid or args.device
---   2. Saved per-session sticky binding (~/.cache/rex-baguette/sessions.json)
---   3. Project `.rex-baguette.json` or exact match on session label / cwd folder name
---   4. Interactive rex.ui.pick (saved back to the session store)
--- Must be called directly from an action's run() (never inside pcall).
 local function resolve_session_simulator(ctx, args, opts)
-  args = args or {}
-  opts = opts or {}
-  local filter = opts.filter or "all"
-  local force_pick = opts.force_pick == true or args.pick == true
-
+  args, opts = args or {}, opts or {}
+  local filter, session_id = opts.filter or "all", ctx and ctx.session_id or nil
   local data, err = list_simulators(ctx)
-  if not data then
-    rex.log("warn", "rex-baguette: " .. tostring(err))
-    return nil, err
+  if not data then rex.log("warn", "rex-baguette: " .. tostring(err)); return nil, err end
+  local function remember(sim)
+    if opts.save ~= false then save_session_binding(session_id, sim) end
+    return sim, nil
   end
 
-  local session_id = ctx and ctx.session_id or nil
-
-  -- Tier 1: Explicit argument (udid or device name)
-  local explicit = (args.udid and args.udid ~= "" and args.udid)
-    or (args.device and args.device ~= "" and args.device)
-    or nil
+  local explicit = (nonempty(args.udid) and args.udid) or (nonempty(args.device) and args.device) or nil
   if explicit then
     local matched = match_simulator(data, explicit, false)
-    if matched then
-      if opts.save ~= false then save_session_binding(session_id, matched) end
-      return matched, nil
-    end
-    -- Allow raw UDID even if baguette list didn't include it
-    if args.udid and args.udid ~= "" then
-      return { udid = args.udid, name = args.udid:sub(1, 8), _booted = true }, nil
-    end
+    if matched then return remember(matched) end
+    if nonempty(args.udid) then return { udid = args.udid, name = args.udid:sub(1, 8), _booted = true }, nil end
     return nil, "no simulator matching: " .. tostring(explicit)
   end
 
-  if not force_pick then
-    -- Tier 2: Per-session sticky binding
+  if not (opts.force_pick == true or args.pick == true) then
     local bound = get_session_binding(session_id)
-    if bound and data.by_udid[bound.udid] then
-      local sim = data.by_udid[bound.udid]
-      if matches_filter(sim, filter) then
-        return sim, nil
-      end
-    end
+    local bound_sim = bound and data.by_udid[bound.udid]
+    if bound_sim and matches_filter(bound_sim, filter) then return bound_sim, nil end
 
-    -- Tier 3: Project `.rex-baguette.json`, session label, or cwd folder basename
-    local is_remote = should_use_session_host(ctx)
-    local pwd = get_focused_pwd(ctx)
-    if pwd and not is_remote then
-      local proj = read_project_config(pwd)
-      if proj then
-        local q = proj.udid or proj.device
-        local matched = match_simulator(data, q, false)
-        if matched and matches_filter(matched, filter) then
-          if opts.save ~= false then save_session_binding(session_id, matched) end
-          return matched, nil
-        end
-      end
-    end
+    local pwd_res = (ctx and ctx.block_id) and rex.block.call("com.superlogical.terminal", "pwd", { block_id = ctx.block_id }) or nil
+    local pwd = (type(pwd_res) == "table" and nonempty(pwd_res.pwd)) and pwd_res.pwd or nil
+    local view = rex.session.view{ session_id = session_id }
+    local label = type(view) == "table" and ((nonempty(view.label) and view.label)
+      or (type(view.session) == "table" and nonempty(view.session.label) and view.session.label)) or nil
+    local proj = (pwd and not should_use_session_host(ctx)) and read_project_config(pwd) or nil
 
-    -- Exact match against Rex session label (e.g. session "my-ios-app" -> sim "my-ios-app")
-    local session_label = get_session_label(ctx)
-    if session_label then
-      local matched = match_simulator(data, session_label, true)
-      if matched and matches_filter(matched, filter) then
-        if opts.save ~= false then save_session_binding(session_id, matched) end
-        return matched, nil
-      end
+    for _, c in ipairs({
+      { proj and (proj.udid or proj.device), false }, { label, true },
+      { pwd and pwd:gsub("/+$", ""):match("([^/]+)$"), true }, { config.device, false },
+    }) do
+      local matched = match_simulator(data, c[1], c[2])
+      if matched and matches_filter(matched, filter) then return remember(matched) end
     end
-
-    -- Exact match against focused pane folder basename (e.g. ~/dev/feature-checkout)
-    if pwd then
-      local folder = pwd:gsub("/+$", ""):match("([^/]+)$")
-      if folder then
-        local matched = match_simulator(data, folder, true)
-        if matched and matches_filter(matched, filter) then
-          if opts.save ~= false then save_session_binding(session_id, matched) end
-          return matched, nil
-        end
-      end
-    end
-
-    -- Configured default device in init.lua
-    if config.device and config.device ~= "" then
-      local matched = match_simulator(data, config.device, false)
-      if matched and matches_filter(matched, filter) then
-        if opts.save ~= false then save_session_binding(session_id, matched) end
-        return matched, nil
-      end
-    end
-
-    -- For quick actions targeting a running sim, auto-select if only 1 sim is booted
-    if opts.auto_single_running and filter == "running" and #data.running == 1 then
-      return data.running[1], nil
-    end
+    if opts.auto_single_running and filter == "running" and #data.running == 1 then return data.running[1], nil end
   end
 
-  -- Tier 4: Interactive Command Palette picker
   local sim, pick_err = pick_simulator_ui(ctx, data, opts.title or "Select Simulator", filter, not opts.no_fallback)
-  if sim and opts.save ~= false then
-    save_session_binding(session_id, sim)
-  end
-  return sim, pick_err
+  return sim and remember(sim) or nil, pick_err
 end
 
 -- MARK: Pane & Layer Helpers
 
-local function build_streamer_command(ctx, sim, opts)
-  opts = opts or {}
-  local is_remote = should_use_session_host(ctx)
-  local cmd = {
-    resolve_streamer_bin(is_remote),
-    "--udid", sim.udid,
-    "--name", sim.name or sim.udid:sub(1, 8),
-    "--fps", tostring(opts.fps or config.fps),
-    "--quality", tostring(opts.quality or config.quality),
-    "--scale", tostring(opts.scale or config.scale),
-    "--max-scale", tostring(opts.max_scale or config.max_scale),
-    "--codec", tostring(opts.codec or config.codec),
-    "--mouse", tostring(opts.mouse or config.mouse),
-  }
-  if ctx and ctx.session_id and ctx.session_id ~= "" then
-    table.insert(cmd, "--session-id")
-    table.insert(cmd, ctx.session_id)
-  end
-  if not is_remote then
-    table.insert(cmd, "--baguette")
-    table.insert(cmd, resolve_baguette_bin(false))
-  elseif config.baguette_bin and config.baguette_bin ~= "" then
-    table.insert(cmd, "--baguette")
-    table.insert(cmd, config.baguette_bin)
-  end
-  if config.device_set and config.device_set ~= "" then
-    table.insert(cmd, "--device-set")
-    table.insert(cmd, is_remote and config.device_set or expand_home(config.device_set))
-  end
-  if not sim._booted then
-    table.insert(cmd, "--boot")
-  end
-  return cmd
-end
-
 local function build_stream_layout(ctx, sim, opts)
-  local is_remote = should_use_session_host(ctx)
-  local cmd = build_streamer_command(ctx, sim, opts)
+  opts = opts or {}
+  local is_remote, h = should_use_session_host(ctx), os.getenv("HOME") or ""
+  local streamer = resolve_bin("streamer_bin", "rex-baguette-stream", {
+    ROOT .. "/bin/rex-baguette", h .. "/.local/bin/rex-baguette-stream",
+    "/opt/homebrew/bin/rex-baguette-stream", "/usr/local/bin/rex-baguette-stream",
+  }, is_remote)
+  local cmd = {
+    streamer, "--udid", sim.udid, "--name", sim.name or sim.udid:sub(1, 8),
+    "--fps", tostring(opts.fps or config.fps), "--quality", tostring(opts.quality or config.quality),
+    "--scale", tostring(opts.scale or config.scale), "--max-scale", tostring(opts.max_scale or config.max_scale),
+    "--codec", tostring(opts.codec or config.codec), "--mouse", tostring(opts.mouse or config.mouse),
+  }
+  if ctx and nonempty(ctx.session_id) then cmd[#cmd + 1], cmd[#cmd + 2] = "--session-id", ctx.session_id end
+  if not is_remote then
+    cmd[#cmd + 1], cmd[#cmd + 2] = "--baguette", find_local_baguette() or "baguette"
+  elseif nonempty(config.baguette_bin) then
+    cmd[#cmd + 1], cmd[#cmd + 2] = "--baguette", config.baguette_bin
+  end
+  append_device_set(cmd, is_remote)
+  if not sim._booted then cmd[#cmd + 1] = "--boot" end
 
-  -- On remote session hosts where streamer_bin wasn't explicitly configured,
-  -- probe common clone/Amber locations before falling back to PATH.
-  if is_remote and (not config.streamer_bin or config.streamer_bin == "") then
-    local args_only = {}
-    for i = 2, #cmd do
-      table.insert(args_only, cmd[i])
-    end
-    local probe = table.concat({
-      'for p in',
-      '  "$(command -v rex-baguette-stream 2>/dev/null || true)"',
-      '  "$HOME/.local/share/rex-baguette/bin/rex-baguette"',
-      '  "$HOME/.local/share/rex/amber/plugins/rex-baguette/bin/rex-baguette"',
-      '  "$HOME/.local/bin/rex-baguette-stream"; do',
-      '  [ -n "$p" ] && [ -x "$p" ] && exec "$p" "$@";',
-      'done;',
-      'echo "rex-baguette not found on host; install rex-baguette on the host Mac" >&2; exit 1',
-    }, " ")
-    local wrapped = { "sh", "-c", probe, "--" }
-    for _, a in ipairs(args_only) do
-      table.insert(wrapped, a)
-    end
-    cmd = wrapped
+  if is_remote and not nonempty(config.streamer_bin) then
+    cmd = { "sh", "-c", REMOTE_PROBE, "--", unpack(cmd, 2) }
   elseif is_remote and cmd[1]:sub(1, 2) == "~/" then
-    -- A configured streamer_bin such as ~/bin/rex-baguette must be resolved on the host.
-    local wrapped = { "sh", "-c", 'bin="$HOME/$1"; shift; exec "$bin" "$@"', "--", cmd[1]:sub(3) }
-    for i = 2, #cmd do
-      table.insert(wrapped, cmd[i])
-    end
-    cmd = wrapped
+    cmd = { "sh", "-c", 'bin="$HOME/$1"; shift; exec "$bin" "$@"', "--", cmd[1]:sub(3), unpack(cmd, 2) }
   end
 
-  local block_opts = {
-    command = cmd,
-    exit    = { on_completion = true },
-  }
-  if cmd[1] and cmd[1]:sub(1, 1) == "/" then
-    block_opts.shell = "none"
-  end
-  return rex.layout.block{
-    flavor  = "com.superlogical.terminal.shell",
-    options = block_opts,
-  }
+  local block_opts = { command = cmd, exit = { on_completion = true } }
+  if cmd[1] and cmd[1]:sub(1, 1) == "/" then block_opts.shell = "none" end
+  return rex.layout.block{ flavor = "com.superlogical.terminal.shell", options = block_opts }
 end
 
-local function label_created_block(ctx, res, sim_name)
-  if res and res.block_ids and res.block_ids[1] then
-    rex.session.set_block_label{
-      session_id = ctx and ctx.session_id or nil,
-      block_id   = res.block_ids[1],
-      label      = "Sim: " .. (sim_name or "iOS"),
+local function open_stream_pane(ctx, sim, kind, opts)
+  opts = opts or {}
+  local layout, res, err = build_stream_layout(ctx, sim, opts.args), nil, nil
+  if kind == "float" then
+    res, err = rex.session.new_layer{
+      session_id = ctx.session_id, bounds = opts.bounds or config.float_bounds, layout = layout, focus = true,
+    }
+  else
+    res, err = rex.session.new_split{
+      session_id = ctx.session_id, anchor_id = opts.anchor_id or ctx.block_id,
+      direction = opts.direction or config.split_direction, side = opts.side or config.split_side,
+      ratio = opts.ratio or config.split_ratio, layout = layout, focus = true,
     }
   end
+  if not res then
+    rex.log("error", "rex-baguette: " .. (kind == "float" and "new_layer" or "new_split") .. " failed: " .. tostring(err))
+    return nil, tostring(err)
+  end
+  local bid = res.block_ids and res.block_ids[1] or nil
+  if bid then rex.session.set_block_label{ session_id = ctx.session_id, block_id = bid, label = "Sim: " .. (sim.name or "iOS") } end
+  return { ok = true, udid = sim.udid, name = sim.name, block_id = bid }, nil
 end
 
--- Finds an open `Sim:` block (and its layer) in the active window.
 local function find_active_sim_block(ctx, kind_filter)
   local view = rex.session.view{ session_id = ctx and ctx.session_id or nil }
   if not view or not view.windows then return nil, nil end
-
-  local active_win = nil
-  for _, w in ipairs(view.windows) do
-    if w.window_id == view.active_window_id then
-      active_win = w
-      break
-    end
-  end
-  if not active_win then active_win = view.windows[1] end
-  if not active_win or not active_win.layers then return nil, nil end
-
-  local block_labels = {}
-  if view.blocks then
-    for _, b in ipairs(view.blocks) do
-      if b.block_id then
-        block_labels[b.block_id] = b.label or ""
-      end
-    end
-  end
-
-  local function find_sim_block_in_tree(node)
+  local win, labels = view.windows[1], {}
+  for _, w in ipairs(view.windows) do if w.window_id == view.active_window_id then win = w; break end end
+  if not win or not win.layers then return nil, nil end
+  for _, b in ipairs(view.blocks or {}) do if b.block_id then labels[b.block_id] = b.label or "" end end
+  local function walk(node)
     if not node then return nil end
     local bid = node.block_id or (node.block and node.block.block_id)
-    if bid then
-      local lbl = block_labels[bid] or ""
-      if lbl:sub(1, 4) == "Sim:" then return bid end
-    end
-    local found = find_sim_block_in_tree(node.before)
-      or find_sim_block_in_tree(node.after)
-    if found then return found end
-    if node.split then
-      return find_sim_block_in_tree(node.split.before)
-        or find_sim_block_in_tree(node.split.after)
-    end
-    return nil
+    if bid and (labels[bid] or ""):sub(1, 4) == "Sim:" then return bid end
+    local s = node.split
+    return walk(node.before) or walk(node.after) or (s and (walk(s.before) or walk(s.after)))
   end
-
-  for _, layer in ipairs(active_win.layers) do
+  for _, layer in ipairs(win.layers) do
     if not kind_filter or layer.kind == kind_filter then
-      local bid = find_sim_block_in_tree(layer.layout or layer.root)
-      if bid then
-        return bid, layer
-      end
+      local bid = walk(layer.layout or layer.root)
+      if bid then return bid, layer end
     end
   end
-  return nil, nil
 end
 
-local function find_floating_sim_layer(ctx)
-  local _, layer = find_active_sim_block(ctx, "floating")
-  return layer
+-- MARK: Registered Rex Actions & Bindings
+
+local function to_items(rows)
+  local out = {}
+  for i, r in ipairs(rows) do out[i] = { id = r[1], title = r[2], icon = r[3] or "terminal" } end
+  return out
 end
 
--- MARK: Registered Rex Actions
+local BUTTON_ITEMS = to_items({
+  { "home", "Home", "star" }, { "app-switcher", "App Switcher", "code" }, { "lock", "Lock Screen", "gear" },
+  { "volume-up", "Volume Up", "plus" }, { "volume-down", "Volume Down", "tag" }, { "action", "Action Button", "star" },
+  { "software-keyboard", "Toggle Keyboard" }, { "pull-down-to-notification-center", "Notification Center", "document" },
+  { "pull-down-to-lock-screen", "Lock Screen Pull", "document" },
+})
+local ORIENTATION_ITEMS = to_items({
+  { "portrait", "Portrait" }, { "landscape-left", "Landscape Left" },
+  { "landscape-right", "Landscape Right" }, { "portrait-upside-down", "Portrait Upside Down" },
+})
+local FLOAT_PRESETS = {
+  small = { 0.74, 0.16, 0.24, 0.74 }, medium = { 0.66, 0.04, 0.32, 0.92 },
+  large = { 0.54, 0.02, 0.44, 0.96 }, wide   = { 0.25, 0.12, 0.72, 0.76 },
+}
+local FLOAT_PRESET_ITEMS = to_items({
+  { "small", "Small (24% width)" }, { "medium", "Medium (32% width)", "star" },
+  { "large", "Large (44% width)" }, { "wide", "Wide / Landscape" },
+})
+local ACTION_FOR_KEY = {
+  stream = "baguette_stream", stream_float = "baguette_stream_float",
+  toggle_float = "baguette_toggle_float", toggle = "baguette_toggle_float",
+  pick = "baguette_pick_device", devices = "baguette_pick_device",
+  boot = "baguette_boot", shutdown = "baguette_shutdown", button = "baguette_button", rotate = "baguette_rotate",
+  type = "baguette_type", screenshot = "baguette_screenshot", heal = "baguette_heal", resize_float = "baguette_resize_float",
+}
 
 local function register_actions()
-  rex.action{
-    name        = "baguette_stream",
-    title       = "Baguette: Stream Simulator (Split)",
-    description = "Stream this session's simulator (or pick one) inside a split Rex pane",
-    category    = "Baguette",
-    keywords    = "ios simulator iphone ipad stream mobile xcode",
-    args = {
-      udid      = "string?",
-      device    = "string?",
-      pick      = "boolean?",
-      direction = "string?",
-      side      = "string?",
-      ratio     = "number?",
-      fps       = "integer?",
-      scale     = "integer?",
-      max_scale = "number?",
-    },
-    run = function(ctx, args)
+  local function action(spec) spec.category = "Baguette"; rex.action(spec) end
+  local function sim_action(spec, ropts, fn)
+    spec.args = spec.args or { udid = "string?", device = "string?" }
+    spec.run = function(ctx, args)
       args = args or {}
-      local sim, pick_err = resolve_session_simulator(ctx, args, {
-        title  = "Stream Simulator (Split)",
-        filter = "all",
-      })
-      if not sim then
-        return { ok = false, error = pick_err or "no simulator selected" }
-      end
+      local opts = {}
+      for k, v in pairs(ropts) do opts[k] = v end
+      if opts.pick_when_implicit then opts.force_pick = not (args.udid or args.device) end
+      local sim = resolve_session_simulator(ctx, args, opts)
+      if sim then return fn(ctx, args, sim) end
+    end
+    action(spec)
+  end
 
-      local res, err = rex.session.new_split{
-        session_id = ctx.session_id,
-        anchor_id  = ctx.block_id,
-        direction  = args.direction or config.split_direction,
-        side       = args.side or config.split_side,
-        ratio      = args.ratio or config.split_ratio,
-        layout     = build_stream_layout(ctx, sim, args),
-        focus      = true,
-      }
-      if not res then
-        rex.log("error", "rex-baguette: new_split failed: " .. tostring(err))
-        return { ok = false, error = tostring(err) }
-      end
-      label_created_block(ctx, res, sim.name)
-      return {
-        ok       = true,
-        udid     = sim.udid,
-        name     = sim.name,
-        block_id = res.block_ids and res.block_ids[1] or nil,
-      }
-    end,
-  }
+  local stream_args = { udid = "string?", device = "string?", pick = "boolean?", fps = "integer?", scale = "integer?", max_scale = "number?" }
+  local split_args = { direction = "string?", side = "string?", ratio = "number?" }
+  for k, v in pairs(stream_args) do split_args[k] = v end
 
-  rex.action{
-    name        = "baguette_stream_float",
-    title       = "Baguette: Stream Simulator (Floating)",
-    description = "Stream this session's simulator (or pick one) in a floating Rex overlay pane",
-    category    = "Baguette",
-    keywords    = "ios simulator iphone float overlay stream mobile",
-    args = {
-      udid      = "string?",
-      device    = "string?",
-      pick      = "boolean?",
-      fps       = "integer?",
-      scale     = "integer?",
-      max_scale = "number?",
-    },
-    run = function(ctx, args)
-      args = args or {}
-      local sim, pick_err = resolve_session_simulator(ctx, args, {
-        title  = "Stream Simulator (Floating)",
-        filter = "all",
-      })
-      if not sim then
-        return { ok = false, error = pick_err or "no simulator selected" }
-      end
-
-      local res, err = rex.session.new_layer{
-        session_id = ctx.session_id,
-        bounds     = config.float_bounds,
-        layout     = build_stream_layout(ctx, sim, args),
-        focus      = true,
-      }
-      if not res then
-        rex.log("error", "rex-baguette: new_layer failed: " .. tostring(err))
-        return { ok = false, error = tostring(err) }
-      end
-      label_created_block(ctx, res, sim.name)
-      return {
-        ok       = true,
-        udid     = sim.udid,
-        name     = sim.name,
-        block_id = res.block_ids and res.block_ids[1] or nil,
-      }
-    end,
-  }
-
-  rex.action{
-    name        = "baguette_pick_device",
-    title       = "Baguette: Pick / Switch Simulator…",
+  for _, cfg in ipairs({
+    { "baguette_stream", "Baguette: Stream Simulator (Split)", "Stream this session's simulator (or pick one) inside a split Rex pane",
+      "ios simulator iphone ipad stream mobile xcode", split_args, "split", "Stream Simulator (Split)" },
+    { "baguette_stream_float", "Baguette: Stream Simulator (Floating)", "Stream this session's simulator (or pick one) in a floating Rex overlay pane",
+      "ios simulator iphone float overlay stream mobile", stream_args, "float", "Stream Simulator (Floating)" },
+  }) do
+    action({
+      name = cfg[1], title = cfg[2], description = cfg[3], keywords = cfg[4], args = cfg[5],
+      run = function(ctx, args)
+        args = args or {}
+        local sim, err = resolve_session_simulator(ctx, args, { title = cfg[7], filter = "all" })
+        if not sim then return { ok = false, error = err or "no simulator selected" } end
+        local out, perr = open_stream_pane(ctx, sim, cfg[6], { args = args, direction = args.direction, side = args.side, ratio = args.ratio })
+        return out or { ok = false, error = perr }
+      end,
+    })
+  end
+  action({
+    name = "baguette_pick_device", title = "Baguette: Pick / Switch Simulator…",
     description = "Bind this Rex session to a specific simulator and switch any open simulator pane to it",
-    category    = "Baguette",
-    keywords    = "ios simulator switch pick device bind session choose",
-    args = {
-      udid   = "string?",
-      device = "string?",
-    },
+    keywords = "ios simulator switch pick device bind session choose", args = { udid = "string?", device = "string?" },
     run = function(ctx, args)
-      args = args or {}
-      local sim, pick_err = resolve_session_simulator(ctx, args, {
-        title      = "Pick Simulator for Session",
-        filter     = "all",
-        force_pick = true,
-      })
-      if not sim then
-        return { ok = false, error = pick_err or "no simulator selected" }
-      end
-
+      local sim, err = resolve_session_simulator(ctx, args or {}, { title = "Pick Simulator for Session", filter = "all", force_pick = true })
+      if not sim then return { ok = false, error = err or "no simulator selected" } end
       local existing_block, existing_layer = find_active_sim_block(ctx, nil)
       if existing_block and existing_layer then
-        local is_float = (existing_layer.kind == "floating")
-        local bounds = existing_layer.bounds or config.float_bounds
-        if is_float then
-          rex.session.close_layer{
-            session_id = ctx.session_id,
-            layer_id   = existing_layer.layer_id,
-          }
-          local res, err = rex.session.new_layer{
-            session_id = ctx.session_id,
-            bounds     = bounds,
-            layout     = build_stream_layout(ctx, sim, nil),
-            focus      = true,
-          }
-          if not res then
-            rex.log("error", "rex-baguette: new_layer failed: " .. tostring(err))
-            return { ok = false, error = tostring(err) }
-          end
-          label_created_block(ctx, res, sim.name)
-          return { ok = true, udid = sim.udid, name = sim.name, block_id = res.block_ids and res.block_ids[1] }
-        else
-          -- Replace tiled sim pane in place: split next to it, then close old pane.
-          local res, err = rex.session.new_split{
-            session_id = ctx.session_id,
-            anchor_id  = existing_block,
-            direction  = config.split_direction,
-            side       = config.split_side,
-            ratio      = 0.5,
-            layout     = build_stream_layout(ctx, sim, nil),
-            focus      = true,
-          }
-          if not res then
-            -- Keep the existing pane rather than closing it with nothing to replace it.
-            rex.log("error", "rex-baguette: new_split failed: " .. tostring(err))
-            return { ok = false, error = tostring(err) }
-          end
-          rex.call("block.close", {
-            session_id = ctx.session_id,
-            block_id   = existing_block,
-          })
-          label_created_block(ctx, res, sim.name)
-          return { ok = true, udid = sim.udid, name = sim.name, block_id = res.block_ids and res.block_ids[1] }
+        if existing_layer.kind == "floating" then
+          rex.session.close_layer{ session_id = ctx.session_id, layer_id = existing_layer.layer_id }
+          local out, perr = open_stream_pane(ctx, sim, "float", { bounds = existing_layer.bounds })
+          return out or { ok = false, error = perr }
         end
+        local out, perr = open_stream_pane(ctx, sim, "split", { anchor_id = existing_block, ratio = 0.5 })
+        if not out then return { ok = false, error = perr } end
+        rex.call("block.close", { session_id = ctx.session_id, block_id = existing_block })
+        return out
       end
-
-      -- No simulator pane open yet: open a new split with the picked simulator.
-      local res, err = rex.session.new_split{
-        session_id = ctx.session_id,
-        anchor_id  = ctx.block_id,
-        direction  = config.split_direction,
-        side       = config.split_side,
-        ratio      = config.split_ratio,
-        layout     = build_stream_layout(ctx, sim, nil),
-        focus      = true,
-      }
-      if not res then
-        return { ok = false, error = tostring(err) }
-      end
-      label_created_block(ctx, res, sim.name)
-      return { ok = true, udid = sim.udid, name = sim.name, block_id = res.block_ids and res.block_ids[1] }
+      local out, perr = open_stream_pane(ctx, sim, "split", {})
+      return out or { ok = false, error = perr }
     end,
-  }
-
-  rex.action{
-    name        = "baguette_toggle_float",
-    title       = "Baguette: Toggle Floating Simulator",
+  })
+  action({
+    name = "baguette_toggle_float", title = "Baguette: Toggle Floating Simulator",
     description = "Show or minimize the floating simulator pane, or launch this session's simulator",
-    category    = "Baguette",
-    keywords    = "ios simulator float toggle show hide",
+    keywords = "ios simulator float toggle show hide",
     run = function(ctx)
-      local layer = find_floating_sim_layer(ctx)
+      local _, layer = find_active_sim_block(ctx, "floating")
       if layer and layer.layer_id then
-        if layer.state == "minimized" then
-          rex.session.set_layer_state{
-            session_id = ctx.session_id,
-            layer_id   = layer.layer_id,
-            state      = "normal",
-            focus      = true,
-          }
-        else
-          rex.session.set_layer_state{
-            session_id = ctx.session_id,
-            layer_id   = layer.layer_id,
-            state      = "minimized",
-          }
-        end
+        local minimized = layer.state == "minimized"
+        rex.session.set_layer_state{ session_id = ctx.session_id, layer_id = layer.layer_id, state = minimized and "normal" or "minimized", focus = minimized or nil }
         return
       end
-
-      local sim = resolve_session_simulator(ctx, nil, {
-        title               = "Stream Simulator (Floating)",
-        filter              = "all",
-        auto_single_running = true,
-      })
-      if not sim then return end
-
-      local res, err = rex.session.new_layer{
-        session_id = ctx.session_id,
-        bounds     = config.float_bounds,
-        layout     = build_stream_layout(ctx, sim, nil),
-        focus      = true,
-      }
-      if not res then
-        rex.log("error", "rex-baguette: new_layer failed: " .. tostring(err))
-        return
-      end
-      label_created_block(ctx, res, sim.name)
+      local sim = resolve_session_simulator(ctx, nil, { title = "Stream Simulator (Floating)", filter = "all", auto_single_running = true })
+      if sim then open_stream_pane(ctx, sim, "float", {}) end
     end,
-  }
-
-  rex.action{
-    name        = "baguette_boot",
-    title       = "Baguette: Boot Simulator…",
-    description = "Boot a shutdown iOS simulator headlessly via Baguette",
-    category    = "Baguette",
-    keywords    = "ios simulator boot start headless",
-    args        = { udid = "string?", device = "string?" },
-    run = function(ctx, args)
-      args = args or {}
-      local sim = resolve_session_simulator(ctx, args, {
-        title       = "Boot Simulator",
-        filter      = "shutdown",
-        force_pick  = not (args.udid or args.device),
-        no_fallback = true,
-      })
-      if not sim then return end
-      exec_baguette(ctx, { "boot", "--udid", sim.udid }, { timeout = 60 })
-    end,
-  }
-
-  rex.action{
-    name        = "baguette_shutdown",
-    title       = "Baguette: Shutdown Simulator…",
-    description = "Shut down a booted iOS simulator",
-    category    = "Baguette",
-    keywords    = "ios simulator shutdown stop kill",
-    args        = { udid = "string?", device = "string?" },
-    run = function(ctx, args)
-      args = args or {}
-      local sim = resolve_session_simulator(ctx, args, {
-        title       = "Shutdown Simulator",
-        filter      = "running",
-        force_pick  = not (args.udid or args.device),
-        save        = false,
-        no_fallback = true,
-      })
-      if not sim then return end
-      exec_baguette(ctx, { "shutdown", "--udid", sim.udid }, { timeout = 30 })
-    end,
-  }
-
-  rex.action{
-    name        = "baguette_button",
-    title       = "Baguette: Press Hardware Button…",
+  })
+  sim_action({ name = "baguette_boot", title = "Baguette: Boot Simulator…",
+    description = "Boot a shutdown iOS simulator headlessly via Baguette", keywords = "ios simulator boot start headless" },
+    { title = "Boot Simulator", filter = "shutdown", pick_when_implicit = true, no_fallback = true },
+    function(ctx, _, sim) exec_baguette(ctx, { "boot", "--udid", sim.udid }, { timeout = 60 }) end)
+  sim_action({ name = "baguette_shutdown", title = "Baguette: Shutdown Simulator…",
+    description = "Shut down a booted iOS simulator", keywords = "ios simulator shutdown stop kill" },
+    { title = "Shutdown Simulator", filter = "running", pick_when_implicit = true, save = false, no_fallback = true },
+    function(ctx, _, sim) exec_baguette(ctx, { "shutdown", "--udid", sim.udid }, { timeout = 30 }) end)
+  sim_action({ name = "baguette_button", title = "Baguette: Press Hardware Button…",
     description = "Send a hardware button press (Home, App Switcher, Lock, Volume, etc.) to this session's simulator",
-    category    = "Baguette",
-    keywords    = "ios simulator home lock volume switcher button hardware",
-    args = {
-      udid   = "string?",
-      device = "string?",
-      button = "string?",
-    },
-    run = function(ctx, args)
-      args = args or {}
-      local sim = resolve_session_simulator(ctx, args, {
-        title               = "Target Simulator",
-        filter              = "running",
-        auto_single_running = true,
-      })
-      if not sim then return end
-
-      local button = args.button
-      if not button or button == "" then
-        button = rex.ui.pick{
-          title = "Hardware Button (" .. (sim.name or sim.udid:sub(1, 8)) .. ")",
-          items = {
-            { id = "home",                              title = "Home",                icon = "star" },
-            { id = "app-switcher",                      title = "App Switcher",        icon = "code" },
-            { id = "lock",                              title = "Lock Screen",         icon = "gear" },
-            { id = "volume-up",                         title = "Volume Up",           icon = "plus" },
-            { id = "volume-down",                       title = "Volume Down",         icon = "tag" },
-            { id = "action",                            title = "Action Button",       icon = "star" },
-            { id = "software-keyboard",                 title = "Toggle Keyboard",     icon = "terminal" },
-            { id = "pull-down-to-notification-center",  title = "Notification Center", icon = "document" },
-            { id = "pull-down-to-lock-screen",          title = "Lock Screen Pull",    icon = "document" },
-          },
-        }
-        if not button then return end
-      end
-
-      exec_baguette(ctx, { "press", "--udid", sim.udid, "--button", button }, { timeout = 10 })
-    end,
-  }
-
-  rex.action{
-    name        = "baguette_rotate",
-    title       = "Baguette: Rotate Simulator…",
-    description = "Change this session's simulator interface orientation",
-    category    = "Baguette",
-    keywords    = "ios simulator rotate orientation landscape portrait",
-    args = {
-      udid        = "string?",
-      device      = "string?",
-      orientation = "string?",
-    },
-    run = function(ctx, args)
-      args = args or {}
-      local sim = resolve_session_simulator(ctx, args, {
-        title               = "Rotate Simulator",
-        filter              = "running",
-        auto_single_running = true,
-      })
-      if not sim then return end
-
-      local orientation = args.orientation
-      if not orientation or orientation == "" then
-        orientation = rex.ui.pick{
-          title = "Orientation (" .. (sim.name or sim.udid:sub(1, 8)) .. ")",
-          items = {
-            { id = "portrait",             title = "Portrait",             icon = "terminal" },
-            { id = "landscape-left",       title = "Landscape Left",       icon = "terminal" },
-            { id = "landscape-right",      title = "Landscape Right",      icon = "terminal" },
-            { id = "portrait-upside-down", title = "Portrait Upside Down", icon = "terminal" },
-          },
-        }
-        if not orientation then return end
-      end
-
-      exec_baguette(ctx, { "orientation", "--udid", sim.udid, orientation }, { timeout = 10 })
-    end,
-  }
-
-  rex.action{
-    name        = "baguette_type",
-    title       = "Baguette: Send Text to Simulator…",
+    keywords = "ios simulator home lock volume switcher button hardware", args = { udid = "string?", device = "string?", button = "string?" } },
+    { title = "Target Simulator", filter = "running", auto_single_running = true },
+    function(ctx, args, sim)
+      local btn = nonempty(args.button) and args.button or rex.ui.pick{ title = "Hardware Button (" .. (sim.name or sim.udid:sub(1, 8)) .. ")", items = BUTTON_ITEMS }
+      if btn then exec_baguette(ctx, { "press", "--udid", sim.udid, "--button", btn }, { timeout = 10 }) end
+    end)
+  sim_action({ name = "baguette_rotate", title = "Baguette: Rotate Simulator…",
+    description = "Change this session's simulator interface orientation", keywords = "ios simulator rotate orientation landscape portrait",
+    args = { udid = "string?", device = "string?", orientation = "string?" } },
+    { title = "Rotate Simulator", filter = "running", auto_single_running = true },
+    function(ctx, args, sim)
+      local ori = nonempty(args.orientation) and args.orientation or rex.ui.pick{ title = "Orientation (" .. (sim.name or sim.udid:sub(1, 8)) .. ")", items = ORIENTATION_ITEMS }
+      if ori then exec_baguette(ctx, { "orientation", "--udid", sim.udid, ori }, { timeout = 10 }) end
+    end)
+  sim_action({ name = "baguette_type", title = "Baguette: Send Text to Simulator…",
     description = "Prompt for text and paste it into this session's simulator (full Unicode support)",
-    category    = "Baguette",
-    keywords    = "ios simulator type paste text keyboard input",
-    args = {
-      udid   = "string?",
-      device = "string?",
-      text   = "string?",
-    },
-    run = function(ctx, args)
-      args = args or {}
-      local sim = resolve_session_simulator(ctx, args, {
-        title               = "Target Simulator",
-        filter              = "running",
-        auto_single_running = true,
-      })
-      if not sim then return end
-
-      local text = args.text
-      if not text then
-        text = rex.ui.input{
-          title       = "Send text to " .. (sim.name or "simulator"),
-          placeholder = "Type text to paste into the focused field…",
-          confirm     = "Send",
-        }
-        if not text or text == "" then return end
+    keywords = "ios simulator type paste text keyboard input", args = { udid = "string?", device = "string?", text = "string?" } },
+    { title = "Target Simulator", filter = "running", auto_single_running = true },
+    function(ctx, args, sim)
+      local text = args.text or rex.ui.input{ title = "Send text to " .. (sim.name or "simulator"), placeholder = "Type text to paste into the focused field…", confirm = "Send" }
+      if nonempty(text) then exec_baguette(ctx, { "input", "--udid", sim.udid }, { stdin = rex.json.encode({ type = "paste", text = text }) .. "\n", timeout = 10 }) end
+    end)
+  sim_action({ name = "baguette_screenshot", title = "Baguette: Save Screenshot…",
+    description = "Capture a screenshot of this session's simulator to disk", keywords = "ios simulator screenshot capture image",
+    args = { udid = "string?", device = "string?", output = "string?" } },
+    { title = "Screenshot Simulator", filter = "running", auto_single_running = true },
+    function(ctx, args, sim)
+      local is_remote, out_path = should_use_session_host(ctx), args.output
+      if not nonempty(out_path) then
+        local dir = is_remote and "~/Desktop" or ((os.getenv("HOME") or ".") .. "/Desktop")
+        out_path = rex.ui.input{ title = "Save simulator screenshot", value = dir .. "/sim-" .. os.date("%Y%m%d-%H%M%S") .. ".jpg", confirm = "Save" }
+        if not nonempty(out_path) then return end
       end
-
-      local payload = rex.json.encode({ type = "paste", text = text }) .. "\n"
-      exec_baguette(ctx, { "input", "--udid", sim.udid }, { stdin = payload, timeout = 10 })
-    end,
-  }
-
-  rex.action{
-    name        = "baguette_screenshot",
-    title       = "Baguette: Save Screenshot…",
-    description = "Capture a screenshot of this session's simulator to disk",
-    category    = "Baguette",
-    keywords    = "ios simulator screenshot capture image",
-    args = {
-      udid   = "string?",
-      device = "string?",
-      output = "string?",
-    },
-    run = function(ctx, args)
-      args = args or {}
-      local sim = resolve_session_simulator(ctx, args, {
-        title               = "Screenshot Simulator",
-        filter              = "running",
-        auto_single_running = true,
-      })
-      if not sim then return end
-
-      local out_path = args.output
-      if not out_path or out_path == "" then
-        local is_remote = should_use_session_host(ctx)
-        local default_path = (is_remote and "~/Desktop" or ((os.getenv("HOME") or ".") .. "/Desktop"))
-          .. "/sim-" .. os.date("%Y%m%d-%H%M%S") .. ".jpg"
-        out_path = rex.ui.input{
-          title   = "Save simulator screenshot",
-          value   = default_path,
-          confirm = "Save",
-        }
-        if not out_path or out_path == "" then return end
-      end
-
-      local is_remote = should_use_session_host(ctx)
-      exec_baguette(ctx, {
-        "screenshot", "--udid", sim.udid, "--output", is_remote and out_path or expand_home(out_path)
-      }, { timeout = 15 })
-    end,
-  }
-
-  rex.action{
-    name        = "baguette_heal",
-    title       = "Baguette: Heal Simulator Input (Xcode 27)…",
+      exec_baguette(ctx, { "screenshot", "--udid", sim.udid, "--output", is_remote and out_path or expand_home(out_path) }, { timeout = 15 })
+    end)
+  sim_action({ name = "baguette_heal", title = "Baguette: Heal Simulator Input (Xcode 27)…",
     description = "Reclaim touch input from Xcode 27 Device Hub (restarts SpringBoard on this session's simulator)",
-    category    = "Baguette",
-    keywords    = "ios simulator heal repair input device hub touch stuck xcode",
-    args        = { udid = "string?", device = "string?" },
-    run = function(ctx, args)
-      args = args or {}
-      local sim = resolve_session_simulator(ctx, args, {
-        title               = "Heal Simulator Input",
-        filter              = "running",
-        auto_single_running = true,
-      })
-      if not sim then return end
-      exec_baguette(ctx, { "heal", "--udid", sim.udid }, { timeout = 30 })
-    end,
-  }
-
-  rex.action{
-    name        = "baguette_resize_float",
-    title       = "Baguette: Resize Floating Simulator…",
+    keywords = "ios simulator heal repair input device hub touch stuck xcode" },
+    { title = "Heal Simulator Input", filter = "running", auto_single_running = true },
+    function(ctx, _, sim) exec_baguette(ctx, { "heal", "--udid", sim.udid }, { timeout = 30 }) end)
+  action({
+    name = "baguette_resize_float", title = "Baguette: Resize Floating Simulator…",
     description = "Change the size of an open floating simulator overlay pane",
-    category    = "Baguette",
-    keywords    = "ios simulator resize float size small medium large",
-    args        = { preset = "string?" },
+    keywords = "ios simulator resize float size small medium large", args = { preset = "string?" },
     run = function(ctx, args)
       args = args or {}
-      local layer = find_floating_sim_layer(ctx)
-      if not layer or not layer.layer_id then
-        return { ok = false, error = "no floating simulator pane found in active window" }
-      end
-
-      local presets = {
-        small  = { 0.74, 0.16, 0.24, 0.74 },
-        medium = { 0.66, 0.04, 0.32, 0.92 },
-        large  = { 0.54, 0.02, 0.44, 0.96 },
-        wide   = { 0.25, 0.12, 0.72, 0.76 },
-      }
-
-      local preset = args.preset
-      if not preset or preset == "" then
-        preset = rex.ui.pick{
-          title = "Floating Simulator Size",
-          items = {
-            { id = "small",  title = "Small (24% width)",  icon = "terminal" },
-            { id = "medium", title = "Medium (32% width)", icon = "star" },
-            { id = "large",  title = "Large (44% width)",  icon = "terminal" },
-            { id = "wide",   title = "Wide / Landscape",   icon = "terminal" },
-          },
-        }
-        if not preset then return end
-      end
-
-      local bounds = presets[preset]
+      local _, layer = find_active_sim_block(ctx, "floating")
+      if not layer or not layer.layer_id then return { ok = false, error = "no floating simulator pane found in active window" } end
+      local preset = nonempty(args.preset) and args.preset or rex.ui.pick{ title = "Floating Simulator Size", items = FLOAT_PRESET_ITEMS }
+      if not preset then return end
+      local bounds = FLOAT_PRESETS[preset]
       if not bounds then return { ok = false, error = "unknown preset: " .. tostring(preset) } end
-      rex.session.resize_layer{
-        session_id = ctx.session_id,
-        layer_id   = layer.layer_id,
-        bounds     = bounds,
-      }
+      rex.session.resize_layer{ session_id = ctx.session_id, layer_id = layer.layer_id, bounds = bounds }
       return { ok = true, preset = preset }
     end,
-  }
-end
-
-local function register_bindings()
-  local map = nil
-  if type(config.keys) == "table" then
-    map = config.keys
-  elseif config.bindings == true then
-    map = DEFAULT_BINDINGS
-  elseif type(config.bindings) == "table" then
-    map = config.bindings
-  end
-  if not map then return end
-
-  local action_for_key = {
-    stream       = "baguette_stream",
-    stream_float = "baguette_stream_float",
-    toggle_float = "baguette_toggle_float",
-    toggle       = "baguette_toggle_float",
-    pick         = "baguette_pick_device",
-    devices      = "baguette_pick_device",
-    boot         = "baguette_boot",
-    shutdown     = "baguette_shutdown",
-    button       = "baguette_button",
-    rotate       = "baguette_rotate",
-    type         = "baguette_type",
-    screenshot   = "baguette_screenshot",
-    heal         = "baguette_heal",
-    resize_float = "baguette_resize_float",
-  }
-
-  for name, key in pairs(map) do
-    local action = action_for_key[name]
-    if action and type(key) == "string" and key ~= "" then
-      rex.bind(key, action)
-    end
-  end
+  })
 end
 
 function M.setup(opts)
   config = {}
-  for k, v in pairs(DEFAULT_CONFIG) do
-    config[k] = v
-  end
-  if type(opts) == "table" then
-    for k, v in pairs(opts) do
-      config[k] = v
+  for k, v in pairs(DEFAULT_CONFIG) do config[k] = v end
+  if type(opts) == "table" then for k, v in pairs(opts) do config[k] = v end end
+  register_actions()
+  local map = (type(config.keys) == "table" and config.keys)
+    or (config.bindings == true and DEFAULT_BINDINGS)
+    or (type(config.bindings) == "table" and config.bindings)
+  if map then
+    for name, key in pairs(map) do
+      if ACTION_FOR_KEY[name] and nonempty(key) then rex.bind(key, ACTION_FOR_KEY[name]) end
     end
   end
-
-  register_actions()
-  register_bindings()
 end
 
 return M

@@ -1,16 +1,16 @@
 import Foundation
 
-/// Interactive in-pane TUI device switcher overlay (supports both keyboard filter/arrows and touch/mouse tap).
+/// Interactive in-pane TUI device switcher overlay (supports keyboard filter/arrows and touch/mouse tap).
 public final class DevicePickerOverlay {
-    public private(set) var isOpen: Bool = false
+    public private(set) var isOpen = false
     public private(set) var allDevices: [SimulatorInfo] = []
-    public private(set) var filter: String = ""
-    public private(set) var selectedIndex: Int = 0
-    public private(set) var scrollOffset: Int = 0
-    public private(set) var activeUDID: String = ""
-    public private(set) var isLoading: Bool = false
+    public private(set) var filter = ""
+    public private(set) var selectedIndex = 0
+    public private(set) var scrollOffset = 0
+    public private(set) var activeUDID = ""
+    public private(set) var isLoading = false
 
-    private var rowToDevice: [Int: SimulatorInfo] = [:] // 1-based terminal row -> SimulatorInfo
+    private var rowToDevice: [Int: SimulatorInfo] = [:]
 
     public init() {}
 
@@ -18,9 +18,8 @@ public final class DevicePickerOverlay {
         let query = filter.trimmingCharacters(in: .whitespaces).lowercased()
         guard !query.isEmpty else { return allDevices }
         return allDevices.filter { sim in
-            sim.name.lowercased().contains(query)
-                || sim.runtime.lowercased().contains(query)
-                || sim.udid.lowercased().contains(query)
+            sim.name.lowercased().contains(query) || sim.runtime.lowercased().contains(query) || sim.udid.lowercased()
+                .contains(query)
         }
     }
 
@@ -52,11 +51,7 @@ public final class DevicePickerOverlay {
 
     public func moveSelection(delta: Int) {
         let count = filteredDevices.count
-        guard count > 0 else {
-            selectedIndex = 0
-            return
-        }
-        selectedIndex = (selectedIndex + delta + count) % count
+        selectedIndex = count > 0 ? (selectedIndex + delta + count) % count : 0
     }
 
     public func appendFilter(text: String) {
@@ -74,8 +69,7 @@ public final class DevicePickerOverlay {
 
     public func selectedDevice() -> SimulatorInfo? {
         let list = filteredDevices
-        guard selectedIndex >= 0, selectedIndex < list.count else { return nil }
-        return list[selectedIndex]
+        return list.indices.contains(selectedIndex) ? list[selectedIndex] : nil
     }
 
     public func device(row: Int) -> SimulatorInfo? {
@@ -84,95 +78,61 @@ public final class DevicePickerOverlay {
 
     public func render(cols: Int, rows: Int) -> Data {
         rowToDevice.removeAll(keepingCapacity: true)
-        let usableRows = max(4, rows - 1)
         let boxWidth = min(max(36, cols - 4), 76)
         let startCol = max(1, (cols - boxWidth) / 2 + 1)
-
-        var out = "\u{1B}[?2026h\u{1B}_Ga=d,d=A,q=2\u{1B}\\\u{1B}[2J"
-        out += renderHeader(startCol: startCol, boxWidth: boxWidth)
-
-        let listStartRow = 5
-        let visibleCount = max(1, usableRows - listStartRow)
-        out += renderBody(
-            startCol: startCol,
-            boxWidth: boxWidth,
-            listStartRow: listStartRow,
-            visibleCount: visibleCount
-        )
-        out += "\u{1B}[?2026l"
-        return Data(out.utf8)
-    }
-
-    private func renderHeader(startCol: Int, boxWidth: Int) -> String {
-        let headerBg = "\u{1B}[1;38;5;255;48;5;237m"
         let reset = "\u{1B}[0m"
         let title = pad(text: " Switch Simulator  (↑/↓ or tap · Enter select · Esc cancel)", width: boxWidth)
-        let filterPrompt = filter.isEmpty
-            ? " Filter: (type to search by name or iOS version…)"
-            : " Filter: \(filter)_"
-        return "\u{1B}[2;\(startCol)H\(headerBg)\(title)\(reset)"
-            + "\u{1B}[3;\(startCol)H\u{1B}[38;5;222;48;5;235m\(pad(text: filterPrompt, width: boxWidth))\(reset)"
-    }
+        let prompt = filter.isEmpty ? " Filter: (type to search by name or iOS version…)" : " Filter: \(filter)_"
 
-    private func renderBody(startCol: Int, boxWidth: Int, listStartRow: Int, visibleCount: Int) -> String {
+        var out = "\u{1B}[?2026h\u{1B}_Ga=d,d=A,q=2\u{1B}\\\u{1B}[2J"
+            + "\u{1B}[2;\(startCol)H\u{1B}[1;38;5;255;48;5;237m\(title)\(reset)"
+            + "\u{1B}[3;\(startCol)H\u{1B}[38;5;222;48;5;235m\(pad(text: prompt, width: boxWidth))\(reset)"
+
+        let listStartRow = 5
+        let visibleCount = max(1, max(4, rows - 1) - listStartRow)
         let rowBg = "\u{1B}[38;5;252;48;5;234m"
-        let selBg = "\u{1B}[1;38;5;232;48;5;43m"
         let dim = "\u{1B}[38;5;244;48;5;234m"
-        let reset = "\u{1B}[0m"
 
         if isLoading {
-            return "\u{1B}[\(listStartRow);\(startCol)H\(rowBg)\(pad(text: " Loading simulators via baguette list…", width: boxWidth))\(reset)"
+            out += "\u{1B}[\(listStartRow);\(startCol)H\(rowBg)\(pad(text: " Loading simulators via baguette list…", width: boxWidth))\(reset)"
+        } else {
+            let list = filteredDevices
+            clampSelection()
+            if list.isEmpty {
+                out += "\u{1B}[\(listStartRow);\(startCol)H\(dim)\(pad(text: " No matching simulators.", width: boxWidth))\(reset)"
+            } else {
+                if selectedIndex < scrollOffset {
+                    scrollOffset = selectedIndex
+                }
+                if selectedIndex >= scrollOffset + visibleCount {
+                    scrollOffset = selectedIndex - visibleCount + 1
+                }
+                scrollOffset = max(0, min(scrollOffset, max(0, list.count - visibleCount)))
+                for idx in scrollOffset..<min(list.count, scrollOffset + visibleCount) {
+                    let sim = list[idx]
+                    let row = listStartRow + (idx - scrollOffset)
+                    rowToDevice[row] = sim
+                    let style = idx == selectedIndex ? "\u{1B}[1;38;5;232;48;5;43m" : (sim.isBooted ? rowBg : dim)
+                    out += "\u{1B}[\(row);\(startCol)H\(style)\(formatRow(sim: sim, boxWidth: boxWidth))\(reset)"
+                }
+            }
         }
-
-        let list = filteredDevices
-        clampSelection()
-        if list.isEmpty {
-            return "\u{1B}[\(listStartRow);\(startCol)H\(dim)\(pad(text: " No matching simulators.", width: boxWidth))\(reset)"
-        }
-
-        adjustScrollOffset(listCount: list.count, visibleCount: visibleCount)
-
-        var out = ""
-        let endIdx = min(list.count, scrollOffset + visibleCount)
-        for index in scrollOffset..<endIdx {
-            let sim = list[index]
-            let row = listStartRow + (index - scrollOffset)
-            rowToDevice[row] = sim
-            let line = formatRow(sim: sim, boxWidth: boxWidth)
-            let style = index == selectedIndex ? selBg : (sim.isBooted ? rowBg : dim)
-            out += "\u{1B}[\(row);\(startCol)H\(style)\(line)\(reset)"
-        }
-        return out
+        return Data((out + "\u{1B}[?2026l").utf8)
     }
 
     private func formatRow(sim: SimulatorInfo, boxWidth: Int) -> String {
         let marker = sim.isBooted ? "●" : "○"
-        let currentTag = sim.udid == activeUDID ? " [current]" : ""
-        let rightTag = sim.isBooted ? "Booted" : sim.state
-        let leftText = " \(marker) \(sim.name)\(currentTag)  (\(sim.runtime))"
-        if leftText.count + rightTag.count + 2 <= boxWidth {
-            let gap = max(1, boxWidth - leftText.count - rightTag.count - 1)
-            return leftText + String(repeating: " ", count: gap) + rightTag + " "
-        }
-        return pad(text: leftText, width: boxWidth)
-    }
-
-    private func adjustScrollOffset(listCount: Int, visibleCount: Int) {
-        if selectedIndex < scrollOffset {
-            scrollOffset = selectedIndex
-        } else if selectedIndex >= scrollOffset + visibleCount {
-            scrollOffset = selectedIndex - visibleCount + 1
-        }
-        scrollOffset = max(0, min(scrollOffset, max(0, listCount - visibleCount)))
+        let left = " \(marker) \(sim.name)\(sim.udid == activeUDID ? " [current]" : "")  (\(sim.runtime))"
+        let right = sim.isBooted ? "Booted" : sim.state
+        guard left.count + right.count + 2 <= boxWidth else { return pad(text: left, width: boxWidth) }
+        return left + String(repeating: " ", count: max(1, boxWidth - left.count - right.count - 1)) + right + " "
     }
 
     private func clampSelection() {
         let count = filteredDevices.count
+        selectedIndex = count == 0 ? 0 : min(max(0, selectedIndex), count - 1)
         if count == 0 {
-            selectedIndex = 0
             scrollOffset = 0
-        } else {
-            selectedIndex = min(max(0, selectedIndex), count - 1)
         }
     }
 

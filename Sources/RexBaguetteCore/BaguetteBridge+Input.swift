@@ -2,76 +2,42 @@ import Darwin
 import Foundation
 
 public extension BaguetteBridge {
-    /// Starts the persistent `baguette input` process for low-latency gesture injection.
     func startInput() {
-        inputQueue.async { [weak self] in
-            self?.spawnInputProcessLocked()
-        }
+        inputQueue.async { [weak self] in self?.spawnInputProcessLocked() }
     }
 
-    /// Sends a newline-delimited JSON gesture object to the persistent `baguette input` process.
     func sendInput(payload: [String: Any]) {
         inputQueue.async { [weak self] in
             guard let self, !isStopped else { return }
-            if inputProcess == nil || inputProcess?.isRunning == false {
+            if inputProcess?.isRunning != true {
                 spawnInputProcessLocked()
             }
-            guard let handle = inputStdin,
-                  var data = try? JSONSerialization.data(withJSONObject: payload) else {
-                return
+            if let handle = inputStdin {
+                Self.writeJSONLine(handle: handle, payload: payload)
             }
-            data.append(0x0A)
-            try? handle.write(contentsOf: data)
         }
     }
 
-    func sendTouchDown(point: DevicePoint) {
+    func sendTouch(phase: String, point: DevicePoint, includeEdge: Bool = false) {
         var obj: [String: Any] = [
-            "type": "touch1-down",
+            "type": phase,
             "x": point.x,
             "y": point.y,
             "width": point.width,
             "height": point.height,
         ]
-        if let edge = point.edge {
+        if includeEdge, let edge = point.edge {
             obj["edge"] = edge
         }
         sendInput(payload: obj)
     }
 
-    func sendTouchMove(point: DevicePoint) {
-        sendInput(payload: [
-            "type": "touch1-move",
-            "x": point.x,
-            "y": point.y,
-            "width": point.width,
-            "height": point.height,
-        ])
-    }
-
-    func sendTouchUp(point: DevicePoint) {
-        sendInput(payload: [
-            "type": "touch1-up",
-            "x": point.x,
-            "y": point.y,
-            "width": point.width,
-            "height": point.height,
-        ])
-    }
-
     func sendScroll(deltaX: Double, deltaY: Double) {
-        sendInput(payload: [
-            "type": "scroll",
-            "deltaX": deltaX,
-            "deltaY": deltaY,
-        ])
+        sendInput(payload: ["type": "scroll", "deltaX": deltaX, "deltaY": deltaY])
     }
 
     func sendButton(button: String, duration: Double = 0.0) {
-        var obj: [String: Any] = [
-            "type": "button",
-            "button": button,
-        ]
+        var obj: [String: Any] = ["type": "button", "button": button]
         if duration > 0 {
             obj["duration"] = duration
         }
@@ -86,116 +52,90 @@ public extension BaguetteBridge {
                 obj["modifiers"] = modifiers
             }
             sendInput(payload: obj)
-        case .type(let text):
-            sendInput(payload: ["type": "type", "text": text])
-        case .paste(let text):
-            sendInput(payload: ["type": "paste", "text": text])
+        case .type(let text): sendInput(payload: ["type": "type", "text": text])
+        case .paste(let text): sendInput(payload: ["type": "paste", "text": text])
         }
     }
 
     func setOrientationAsync(orientation: DeviceOrientation, completion: @escaping (Bool) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            var args = baseArgs(subcommand: "orientation")
-            args.append(orientation.rawValue)
-            let res = runCommandSync(args: args, timeout: 15)
+            let res = runCommandSync(args: args(subcommands: ["orientation"]) + [orientation.rawValue], timeout: 15)
             completion(res.exitCode == 0)
         }
+    }
+
+    func listSimulatorsSync() -> [SimulatorInfo] {
+        let res = runCommandSyncBinary(args: args(subcommands: ["list", "--json"], includeUDID: false), timeout: 15)
+        return res.exitCode == 0 ? SessionStore.parseSimulatorListJSON(data: res.stdout) : []
+    }
+
+    func bootSync() -> (ok: Bool, error: String?) {
+        let res = runCommandSync(args: args(subcommands: ["boot"]), timeout: 120)
+        if res.exitCode == 0 {
+            return (true, nil)
+        }
+        return (false, (res.stderr.isEmpty ? res.stdout : res.stderr).trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    func queryScreenDimensions() -> SimulatorDimensions? {
+        decodeDimensions(args: args(subcommands: ["describe-ui"]))
+            ?? decodeDimensions(args: args(subcommands: ["chrome", "layout"]))
+    }
+
+    static func runExecutableSync(
+        executable: String,
+        args: [String],
+        timeout: TimeInterval = 20
+    ) -> (exitCode: Int32, stdout: Data) {
+        let res = runBinary(executable: executable, args: args, timeout: timeout)
+        return (res.exitCode, res.stdout)
     }
 }
 
 extension BaguetteBridge {
     func spawnInputProcessLocked() {
-        guard !isStopped else { return }
-        if let existing = inputProcess, existing.isRunning {
-            return
-        }
-
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: baguettePath)
-        proc.arguments = baseArgs(subcommand: "input")
-
-        let stdinPipe = Self.makeStdinPipe()
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
-        proc.standardInput = stdinPipe
-        proc.standardOutput = stdoutPipe
-        proc.standardError = stderrPipe
-
-        attachInputPipeHandlers(stdoutPipe: stdoutPipe, stderrPipe: stderrPipe)
-
-        proc.terminationHandler = { [weak self] _ in
-            stdoutPipe.fileHandleForReading.readabilityHandler = nil
-            stderrPipe.fileHandleForReading.readabilityHandler = nil
-            self?.inputQueue.async {
-                self?.inputProcess = nil
-                self?.inputStdin = nil
+        guard !isStopped, inputProcess?.isRunning != true else { return }
+        let piped = makePipedProcess(args: args(subcommands: ["input"]))
+        var ackBuffer = Data()
+        Self.readPipe(pipe: piped.stdout) { [weak self] chunk in
+            ackBuffer.append(chunk)
+            while let newline = ackBuffer.firstIndex(of: 0x0A) {
+                let line = Data(ackBuffer[ackBuffer.startIndex..<newline])
+                ackBuffer.removeSubrange(ackBuffer.startIndex...newline)
+                if let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                   obj["ok"] as? Bool == false {
+                    self?
+                        .onStatus?(
+                            "Input error: \((obj["error"] as? String) ?? "input rejected (check baguette version)")"
+                        )
+                }
             }
         }
-
+        Self.readPipe(pipe: piped.stderr) { [weak self] chunk in
+            guard let text = String(data: chunk, encoding: .utf8) else { return }
+            if text.contains("SimDeviceLegacyHIDClient class not found") {
+                self?.onStatus?("HID unavailable on this baguette version — run: brew upgrade baguette")
+            } else if text.contains("Device Hub has attached") {
+                self?.onStatus?("Xcode Device Hub shadows input — run: baguette heal --udid \(self?.udid ?? "")")
+            }
+        }
+        piped.proc.terminationHandler = { [weak self] _ in
+            piped.stdout.fileHandleForReading.readabilityHandler = nil
+            piped.stderr.fileHandleForReading.readabilityHandler = nil
+            self?.inputQueue.async { self?.inputProcess = nil; self?.inputStdin = nil }
+        }
         do {
-            try proc.run()
-            inputProcess = proc
-            inputStdin = stdinPipe.fileHandleForWriting
+            try piped.proc.run()
+            inputProcess = piped.proc
+            inputStdin = piped.stdin.fileHandleForWriting
         } catch {
             onStatus?("input spawn failed: \(error.localizedDescription)")
         }
     }
 
-    /// Runs a one-shot `baguette` subcommand and collects its output. A command that is still
-    /// running after `timeout` seconds is terminated and reported as a failure (exit code -1).
     func runCommandSyncBinary(args: [String], timeout: TimeInterval = 20) -> BinaryProcessOutput {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: baguettePath)
-        proc.arguments = args
-
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        // Helpers must never read from the raw-mode terminal this process owns.
-        proc.standardInput = FileHandle.nullDevice
-        proc.standardOutput = outPipe
-        proc.standardError = errPipe
-
-        let exited = DispatchSemaphore(value: 0)
-        proc.terminationHandler = { _ in exited.signal() }
-
-        do {
-            try proc.run()
-        } catch {
-            return BinaryProcessOutput(exitCode: -1, stdout: Data(), stderr: Data(error.localizedDescription.utf8))
-        }
-
-        var outData = Data()
-        var errData = Data()
-        let group = DispatchGroup()
-
-        group.enter()
-        DispatchQueue.global(qos: .utility).async {
-            outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
-        }
-        group.enter()
-        DispatchQueue.global(qos: .utility).async {
-            errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
-        }
-
-        var timedOut = false
-        if exited.wait(timeout: .now() + timeout) == .timedOut {
-            timedOut = true
-            proc.terminate()
-            if exited.wait(timeout: .now() + 2) == .timedOut {
-                kill(proc.processIdentifier, SIGKILL)
-                exited.wait()
-            }
-        }
-        group.wait()
-
-        if timedOut {
-            let note = "baguette \(args.first ?? "") timed out after \(Int(timeout.rounded()))s"
-            return BinaryProcessOutput(exitCode: -1, stdout: outData, stderr: Data(note.utf8))
-        }
-        return BinaryProcessOutput(exitCode: proc.terminationStatus, stdout: outData, stderr: errData)
+        Self.runBinary(executable: baguettePath, args: args, timeout: timeout)
     }
 
     func runCommandSync(args: [String], timeout: TimeInterval = 20) -> ProcessOutput {
@@ -207,38 +147,64 @@ extension BaguetteBridge {
         )
     }
 
-    private func attachInputPipeHandlers(stdoutPipe: Pipe, stderrPipe: Pipe) {
-        var ackBuffer = Data()
-        stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let chunk = handle.availableData
-            if chunk.isEmpty {
-                handle.readabilityHandler = nil
-                return
-            }
-            ackBuffer.append(chunk)
-            while let newline = ackBuffer.firstIndex(of: 0x0A) {
-                let lineData = Data(ackBuffer[ackBuffer.startIndex..<newline])
-                ackBuffer.removeSubrange(ackBuffer.startIndex...newline)
-                if let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
-                   let ok = obj["ok"] as? Bool, !ok {
-                    let msg = (obj["error"] as? String) ?? "input rejected (check baguette version)"
-                    self?.onStatus?("Input error: \(msg)")
+    private static func runBinary(executable: String, args: [String], timeout: TimeInterval) -> BinaryProcessOutput {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: executable)
+        proc.arguments = args
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        let exited = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in exited.signal() }
+        do { try proc.run() } catch {
+            return BinaryProcessOutput(exitCode: -1, stdout: Data(), stderr: Data(error.localizedDescription.utf8))
+        }
+
+        var outData = Data()
+        var errData = Data()
+        let group = DispatchGroup()
+        for (pipe, isErr) in [(outPipe, false), (errPipe, true)] {
+            group.enter()
+            DispatchQueue.global(qos: .utility).async {
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                if isErr {
+                    errData = data
+                } else {
+                    outData = data
                 }
+                group.leave()
             }
         }
-        stderrPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let chunk = handle.availableData
-            if chunk.isEmpty {
-                handle.readabilityHandler = nil
-                return
-            }
-            if let text = String(data: chunk, encoding: .utf8) {
-                if text.contains("SimDeviceLegacyHIDClient class not found") {
-                    self?.onStatus?("HID unavailable on this baguette version — run: brew upgrade baguette")
-                } else if text.contains("Device Hub has attached") {
-                    self?.onStatus?("Xcode Device Hub shadows input — run: baguette heal --udid \(self?.udid ?? "")")
-                }
+        var timedOut = false
+        if exited.wait(timeout: .now() + timeout) == .timedOut {
+            timedOut = true
+            proc.terminate()
+            if exited.wait(timeout: .now() + 2) == .timedOut {
+                kill(proc.processIdentifier, SIGKILL); exited.wait()
             }
         }
+        group.wait()
+        if timedOut {
+            let note = "baguette \(args.first ?? "") timed out after \(Int(timeout.rounded()))s"
+            return BinaryProcessOutput(exitCode: -1, stdout: outData, stderr: Data(note.utf8))
+        }
+        return BinaryProcessOutput(exitCode: proc.terminationStatus, stdout: outData, stderr: errData)
+    }
+
+    private func decodeDimensions(args: [String]) -> SimulatorDimensions? {
+        struct Box: Decodable { let width, height: Double? }
+        struct Response: Decodable { let screen, frame: Box? }
+        let res = runCommandSyncBinary(args: args, timeout: 10)
+        guard res.exitCode == 0, let parsed = try? JSONDecoder().decode(Response.self, from: res.stdout) else {
+            return nil
+        }
+        for box in [parsed.screen, parsed.frame] {
+            if let width = box?.width, let height = box?.height, width > 0, height > 0 {
+                return SimulatorDimensions(width: width, height: height)
+            }
+        }
+        return nil
     }
 }

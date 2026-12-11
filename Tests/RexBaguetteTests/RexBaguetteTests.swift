@@ -10,15 +10,17 @@ final class RexBaguetteTests: XCTestCase {
         let frame1 = Data([0xFF, 0xD8, 0x01, 0x02, 0x03, 0xFF, 0xD9])
         let frame2 = Data([0xFF, 0xD8, 0xAA, 0xBB, 0xCC, 0xDD, 0xFF, 0xD9])
 
+        let preamble = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n"
+        func partHeader(length: Int) -> String {
+            "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: \(length)\r\n\r\n"
+        }
+
         var stream = Data()
-        stream
-            .append(contentsOf: "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n"
-                .utf8)
-        stream.append(contentsOf: "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: \(frame1.count)\r\n\r\n".utf8)
+        stream.append(contentsOf: preamble.utf8)
+        stream.append(contentsOf: partHeader(length: frame1.count).utf8)
         stream.append(frame1)
-        stream
-            .append(contentsOf: "\r\n--frame\r\nContent-Type: image/jpeg\r\nContent-Length: \(frame2.count)\r\n\r\n"
-                .utf8)
+        stream.append(contentsOf: "\r\n".utf8)
+        stream.append(contentsOf: partHeader(length: frame2.count).utf8)
         stream.append(frame2)
         stream.append(contentsOf: "\r\n".utf8)
 

@@ -14,8 +14,8 @@ extension StreamApp {
     }
 
     func toggleFitScale() {
-        applyDisplayScale(newScale: currentDisplayScale <= 0 ?
-            (config.maxDisplayScale > 0 ? config.maxDisplayScale : 1.5) : 0)
+        let defaultScale = config.maxDisplayScale > 0 ? config.maxDisplayScale : 1.5
+        applyDisplayScale(newScale: currentDisplayScale <= 0 ? defaultScale : 0)
     }
 
     func openDevicePicker() {

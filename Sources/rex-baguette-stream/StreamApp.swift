@@ -81,8 +81,8 @@ final class StreamApp {
             writeStdout(data: Data((config.mouseMode == "auto" ? "\u{1B}[?1016$p\u{1B}[14t" : "\u{1B}[14t").utf8))
         }
 
-        renderSplash(message: config
-            .bootIfNeeded ? "Booting \(currentDeviceName)…" : "Connecting to \(currentDeviceName)…")
+        let verb = config.bootIfNeeded ? "Booting" : "Connecting to"
+        renderSplash(message: "\(verb) \(currentDeviceName)…")
         if !config.sessionID.isEmpty {
             sessionStore.save(sessionID: config.sessionID, udid: currentUDID, name: currentDeviceName)
         }
